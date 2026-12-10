@@ -11,6 +11,7 @@ Usage:
 
 import asyncio
 import base64
+from collections import deque
 import json
 import os
 import time
@@ -58,8 +59,9 @@ TEMP_UPLOADS.mkdir(parents=True, exist_ok=True)
 # Configurable inference parameters
 CONF_THRESH = float(os.getenv("CONF_THRESH", "0.55"))
 IOU_THRESH = float(os.getenv("IOU_THRESH", "0.45"))
-MAX_FRAME_WIDTH = int(os.getenv("MAX_FRAME_WIDTH", "416"))
-CLOUD_VIDEO_FPS = float(os.getenv("CLOUD_VIDEO_FPS", "2.0"))
+MAX_FRAME_WIDTH = int(os.getenv("MAX_FRAME_WIDTH", "512"))
+CLOUD_VIDEO_FPS = float(os.getenv("CLOUD_VIDEO_FPS", "1.0"))
+VIDEO_CONCURRENCY = max(1, min(6, int(os.getenv("VIDEO_CONCURRENCY", "3"))))
 AUDIO_WINDOW_SEC = float(os.getenv("AUDIO_WINDOW_SEC", "2.5"))
 AUDIO_COOLDOWN_SEC = float(os.getenv("AUDIO_COOLDOWN_SEC", "2.5"))
 ADULT_CONFIRM_FRAMES = int(os.getenv("ADULT_CONFIRM_FRAMES", "3"))
@@ -314,6 +316,7 @@ async def analyze_live_frame(
     audio_b64: Optional[str] = Form(None),
     session_id: str = Form("default"),
     dt_sec: float = Form(0.5),
+    overlay_only: int = Form(0),
 ):
     """Real-time single-frame + rolling-audio analysis using Roboflow + Gemini APIs."""
     img_bytes = await frame.read()
@@ -376,11 +379,26 @@ async def analyze_live_frame(
     else:
         vad, cry = audio_analyzer.analyze_audio_chunk(None, TARGET_SR)
 
-    ok, buffer = cv2.imencode(".jpg", annotated_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
-    if not ok:
-        raise HTTPException(status_code=500, detail="Loi ma hoa khung hinh.")
+    frame_b64 = ""
+    if not overlay_only:
+        ok, buffer = cv2.imencode(".jpg", annotated_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
+        if not ok:
+            raise HTTPException(status_code=500, detail="Loi ma hoa khung hinh.")
+        frame_b64 = base64.b64encode(buffer.tobytes()).decode("utf-8")
 
-    frame_b64 = base64.b64encode(buffer.tobytes()).decode("utf-8")
+    fh, fw = img_bgr.shape[:2]
+    norm_boxes = [
+        {
+            "role": b["role"],
+            "conf": round(float(b["conf"]), 3),
+            "x1": round(b["coords"][0] / max(1, fw), 4),
+            "y1": round(b["coords"][1] / max(1, fh), 4),
+            "x2": round(b["coords"][2] / max(1, fw), 4),
+            "y2": round(b["coords"][3] / max(1, fh), 4),
+        }
+        for b in metrics.get("boxes", [])
+    ]
+
     cur_baby = metrics["baby_count"]
     cur_adult = metrics["adult_count"]
     confirmed_alone, alone_dur = tracker.update(cur_baby, cur_adult, dt_sec)
@@ -402,6 +420,8 @@ async def analyze_live_frame(
 
     return JSONResponse(content={
         "frame_b64": frame_b64,
+        "boxes": norm_boxes,
+        "vision_ok": metrics.get("vision_ok", True),
         "is_alone": confirmed_alone,
         "badge": fusion["badge"],
         "color": fusion["color"],
@@ -448,27 +468,47 @@ async def stream_analysis(request: Request, video_path: str = Query(...)):
             vad, cry = audio_analyzer.analyze_audio_chunk(None, TARGET_SR)
 
             frame_idx = 0
-            while True:
+            eof = False
+            pending = deque()
+
+            def _read_next_sampled():
+                nonlocal frame_idx, prev_time_sec, eof
+                while True:
+                    ret, f_bgr = cap.read()
+                    if not ret:
+                        eof = True
+                        return None
+                    frame_idx += 1
+                    if (frame_idx - 1) % frame_step != 0:
+                        continue
+                    h, w = f_bgr.shape[:2]
+                    if w > MAX_FRAME_WIDTH:
+                        scale = MAX_FRAME_WIDTH / float(w)
+                        f_bgr = cv2.resize(f_bgr, (MAX_FRAME_WIDTH, int(h * scale)), interpolation=cv2.INTER_AREA)
+                    cur_t = frame_idx / fps
+                    dt = max(0.0, cur_t - prev_time_sec)
+                    prev_time_sec = cur_t
+                    return (frame_idx, cur_t, dt, f_bgr)
+
+            def _fill_pending():
+                while not eof and len(pending) < VIDEO_CONCURRENCY:
+                    item = _read_next_sampled()
+                    if item is None:
+                        break
+                    f_i, f_t, f_dt, f_bgr = item
+                    fut = loop.run_in_executor(
+                        None, lambda img=f_bgr: vision.detect_frame(img, conf_thresh=CONF_THRESH, iou_thresh=IOU_THRESH)
+                    )
+                    pending.append((f_i, f_t, f_dt, f_bgr, fut))
+
+            _fill_pending()
+            while pending:
                 if await request.is_disconnected():
+                    for _, _, _, _, fut in pending:
+                        fut.cancel()
                     break
 
-                ret, frame_bgr = cap.read()
-                if not ret:
-                    yield f"data: {json.dumps({'event': 'done'})}\n\n"
-                    break
-
-                frame_idx += 1
-                if (frame_idx - 1) % frame_step != 0:
-                    continue
-
-                h, w = frame_bgr.shape[:2]
-                if w > MAX_FRAME_WIDTH:
-                    scale = MAX_FRAME_WIDTH / float(w)
-                    frame_bgr = cv2.resize(frame_bgr, (MAX_FRAME_WIDTH, int(h * scale)), interpolation=cv2.INTER_AREA)
-
-                cur_t = frame_idx / fps
-                dt = max(0.0, cur_t - prev_time_sec)
-                prev_time_sec = cur_t
+                cur_fidx, cur_t, dt, frame_bgr, fut = pending.popleft()
 
                 # Trigger Gemini Audio in background (NON-BLOCKING) so video stream never stalls!
                 audio_bucket = int(cur_t // AUDIO_WINDOW_SEC)
@@ -494,9 +534,10 @@ async def stream_analysis(request: Request, video_path: str = Query(...)):
 
                     asyncio.create_task(_bg_stream_audio(audio_chunk))
 
-                annotated_bgr, metrics = await loop.run_in_executor(
-                    None, lambda f=frame_bgr: vision.detect_frame(f, conf_thresh=CONF_THRESH, iou_thresh=IOU_THRESH)
-                )
+                # Keep pipeline full while awaiting the oldest in-flight frame
+                _fill_pending()
+
+                annotated_bgr, metrics = await fut
                 if metrics.get("vision_ok", True):
                     last_valid_boxes = metrics.get("boxes", [])
                     consecutive_vision_errors = 0
@@ -523,7 +564,7 @@ async def stream_analysis(request: Request, video_path: str = Query(...)):
                     unattended_samples += 1
                 unattended_pct = (unattended_samples / max(1, sampled_count)) * 100.0
 
-                ok, buffer = cv2.imencode(".jpg", annotated_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 82])
+                ok, buffer = cv2.imencode(".jpg", annotated_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
                 if not ok:
                     continue
 
@@ -538,10 +579,10 @@ async def stream_analysis(request: Request, video_path: str = Query(...)):
                     max_baby=max_baby,
                 )
 
-                pct_done = min(100, int((frame_idx / max(1, total_frames)) * 100)) if total_frames > 0 else 0
+                pct_done = min(100, int((cur_fidx / max(1, total_frames)) * 100)) if total_frames > 0 else 0
                 badge_title = f"[{fusion['badge']}] {fusion['title']} ({pct_done}%)"
                 vision_text = (
-                    f"Khung hình {frame_idx}/{total_frames} | "
+                    f"Khung hình {cur_fidx}/{total_frames} | "
                     f"Trẻ em: {cur_baby} | Người lớn: {cur_adult} | "
                     f"Một mình: {alone_dur:.1f}s ({unattended_pct:.0f}%)"
                 )
@@ -550,7 +591,7 @@ async def stream_analysis(request: Request, video_path: str = Query(...)):
                 payload = {
                     "event": "step",
                     "frame_b64": frame_b64,
-                    "frame_idx": frame_idx,
+                    "frame_idx": cur_fidx,
                     "total_frames": total_frames,
                     "pct_done": pct_done,
                     "current_time_sec": round(cur_t, 2),
@@ -565,6 +606,9 @@ async def stream_analysis(request: Request, video_path: str = Query(...)):
                 }
                 yield f"data: {json.dumps(payload)}\n\n"
                 await asyncio.sleep(0.01)
+
+            if not await request.is_disconnected():
+                yield f"data: {json.dumps({'event': 'done'})}\n\n"
         finally:
             cap.release()
 

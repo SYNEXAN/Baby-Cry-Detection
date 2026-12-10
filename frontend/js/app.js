@@ -356,6 +356,82 @@ function getCameraAudioBase64() {
     return btoa(binary);
 }
 
+function clearCameraOverlay() {
+    const canvas = document.getElementById("cameraOverlayCanvas");
+    if (canvas) {
+        const ctx = canvas.getContext("2d");
+        if (ctx) ctx.clearRect(0, 0, canvas.width, canvas.height);
+    }
+}
+
+function drawCameraOverlayBoxes(boxes) {
+    const video = document.getElementById("liveOutputVideo");
+    const canvas = document.getElementById("cameraOverlayCanvas");
+    if (!video || !canvas) return;
+
+    const rect = canvas.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+
+    const dpr = window.devicePixelRatio || 1;
+    const cw = Math.round(rect.width * dpr);
+    const ch = Math.round(rect.height * dpr);
+    if (canvas.width !== cw || canvas.height !== ch) {
+        canvas.width = cw;
+        canvas.height = ch;
+    }
+
+    const ctx = canvas.getContext("2d");
+    ctx.clearRect(0, 0, cw, ch);
+    if (!Array.isArray(boxes) || boxes.length === 0) return;
+
+    const vw = video.videoWidth || rect.width;
+    const vh = video.videoHeight || rect.height;
+    const containerAspect = rect.width / rect.height;
+    const videoAspect = vw / vh;
+
+    let drawW, drawH, offsetX, offsetY;
+    if (videoAspect > containerAspect) {
+        drawW = rect.width;
+        drawH = rect.width / videoAspect;
+        offsetX = 0;
+        offsetY = (rect.height - drawH) / 2;
+    } else {
+        drawH = rect.height;
+        drawW = rect.height * videoAspect;
+        offsetX = (rect.width - drawW) / 2;
+        offsetY = 0;
+    }
+
+    ctx.save();
+    ctx.scale(dpr, dpr);
+    ctx.font = "600 13px system-ui, -apple-system, sans-serif";
+    ctx.lineWidth = 2.5;
+
+    for (const b of boxes) {
+        const x1 = offsetX + b.x1 * drawW;
+        const y1 = offsetY + b.y1 * drawH;
+        const bw = (b.x2 - b.x1) * drawW;
+        const bh = (b.y2 - b.y1) * drawH;
+        if (bw <= 2 || bh <= 2) continue;
+
+        const isAdult = b.role === "adult";
+        const color = isAdult ? "#00FFA3" : "#FF3232";
+        const label = `${isAdult ? "NGUOI LON" : "TRE EM"} ${Math.round((b.conf || 0.85) * 100)}%`;
+
+        ctx.strokeStyle = color;
+        ctx.strokeRect(x1, y1, bw, bh);
+
+        const tw = ctx.measureText(label).width;
+        const th = 20;
+        const ly = Math.max(0, y1 - th);
+        ctx.fillStyle = color;
+        ctx.fillRect(x1, ly, tw + 10, th);
+        ctx.fillStyle = "#000000";
+        ctx.fillText(label, x1 + 5, ly + 14);
+    }
+    ctx.restore();
+}
+
 function stopCameraStream() {
     isCameraActive = false;
     if (cameraLoopTimer) {
@@ -380,6 +456,12 @@ function stopCameraStream() {
     }
     cameraPcmFilled = 0;
     cameraLastFrameMs = 0;
+
+    const liveStage = document.getElementById("liveCameraStage");
+    const liveVid = document.getElementById("liveOutputVideo");
+    if (liveVid) liveVid.srcObject = null;
+    if (liveStage) liveStage.style.display = "none";
+    clearCameraOverlay();
 
     if (cameraStream) {
         cameraStream.getTracks().forEach(track => track.stop());
@@ -425,6 +507,7 @@ async function runCameraRealtimeLoop() {
                 cameraLastFrameMs = nowMs;
                 formData.append("session_id", cameraSessionId);
                 formData.append("dt_sec", dtSec.toFixed(3));
+                formData.append("overlay_only", "1");
 
                 cameraAbortController = new AbortController();
                 const resp = await fetch(`${API_BASE_URL}/api/analyze/frame`, {
@@ -454,8 +537,14 @@ async function runCameraRealtimeLoop() {
                     const data = await resp.json();
 
                     resultPlaceholder.style.display = "none";
-                    outputFrame.style.display = "block";
-                    outputFrame.src = `data:image/jpeg;base64,${data.frame_b64}`;
+                    if (Array.isArray(data.boxes)) {
+                        if (data.vision_ok !== false) {
+                            drawCameraOverlayBoxes(data.boxes);
+                        }
+                    } else if (data.frame_b64) {
+                        outputFrame.style.display = "block";
+                        outputFrame.src = `data:image/jpeg;base64,${data.frame_b64}`;
+                    }
 
                     statusBanner.className = "status-banner active";
                     statusBanner.style.backgroundColor = data.color;
@@ -488,7 +577,7 @@ async function runCameraRealtimeLoop() {
     }
 
     if (isCameraActive) {
-        const delay = frameHadError ? 500 : ((inputVideo.readyState >= 2 && inputVideo.videoWidth > 0) ? 0 : 50);
+        const delay = frameHadError ? 800 : ((inputVideo.readyState >= 2 && inputVideo.videoWidth > 0) ? 350 : 50);
         cameraLoopTimer = setTimeout(runCameraRealtimeLoop, delay);
     }
 }
@@ -559,7 +648,17 @@ async function startCamera() {
         }
 
         resetOutputs();
-        resultPlaceholder.textContent = "Đang kết nối camera trực tiếp (Realtime)...";
+        const liveStage = document.getElementById("liveCameraStage");
+        const liveVid = document.getElementById("liveOutputVideo");
+        if (liveStage && liveVid) {
+            liveVid.srcObject = cameraStream;
+            await liveVid.play();
+            liveStage.style.display = "block";
+            resultPlaceholder.style.display = "none";
+            outputFrame.style.display = "none";
+        } else {
+            resultPlaceholder.textContent = "Đang kết nối camera trực tiếp (Realtime)...";
+        }
         statusBanner.className = "status-banner";
         statusBanner.style.backgroundColor = "#FEF3C7";
         statusBanner.style.color = "#92400E";
@@ -577,6 +676,11 @@ async function startCamera() {
 function resetOutputs() {
     outputFrame.style.display = "none";
     outputFrame.src = "";
+    const liveStage = document.getElementById("liveCameraStage");
+    if (liveStage && !isCameraActive) {
+        liveStage.style.display = "none";
+        clearCameraOverlay();
+    }
     resultPlaceholder.style.display = "block";
     resultPlaceholder.textContent = 'Chưa có khung hình nhận diện. Vui lòng chọn video và bấm "Phân Tích Video".';
 

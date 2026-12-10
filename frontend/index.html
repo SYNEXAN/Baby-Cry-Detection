@@ -41,6 +41,10 @@
                             Chưa có khung hình nhận diện. Vui lòng chọn video và bấm "Phân Tích Video".
                         </div>
                         <img id="outputFrame" src="" alt="Kết Quả Nhận Diện" style="display: none; cursor: pointer;" title="Bấm vào hình để Tạm dừng / Tiếp tục">
+                        <div id="liveCameraStage" class="live-camera-stage" style="display: none;">
+                            <video id="liveOutputVideo" autoplay playsinline muted></video>
+                            <canvas id="cameraOverlayCanvas"></canvas>
+                        </div>
                     </div>
                     
                     <!-- Output Video Player Controls (Underneath & Outside the video) -->

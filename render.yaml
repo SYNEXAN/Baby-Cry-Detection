@@ -14,9 +14,11 @@ services:
       - key: GEMINI_MODEL
         value: gemini-3.5-flash-lite
       - key: GEMINI_VISION_MAX_SIDE
-        value: "640"
+        value: "512"
       - key: CLOUD_VIDEO_FPS
-        value: "1.5"
+        value: "1.0"
+      - key: VIDEO_CONCURRENCY
+        value: "3"
       - key: CONF_THRESH
         value: "0.55"
       - key: CRY_CONF_THRESH

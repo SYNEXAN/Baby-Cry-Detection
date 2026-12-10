@@ -121,14 +121,14 @@ class CloudVisionDetector:
         if self.gemini_api_key.startswith("your_"):
             self.gemini_api_key = ""
         self.gemini_model = os.getenv("GEMINI_VISION_MODEL", os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")).strip()
-        self.gemini_max_side = int(os.getenv("GEMINI_VISION_MAX_SIDE", "640"))
+        self.gemini_max_side = int(os.getenv("GEMINI_VISION_MAX_SIDE", "512"))
         raw_models = os.getenv(
             "GEMINI_VISION_MODELS",
             os.getenv(
                 "GEMINI_MODELS",
                 "gemini-3.5-flash-lite,gemini-3.1-flash-lite,gemma-4-26b-a4b-it,"
                 "gemini-3.8-flash,gemini-3.6-flash,gemini-3.5-flash,gemini-3.7-flash,"
-                "gemini-4-hydrogen,gemma-4-31b-it",
+                "gemini-4-hydrogen",
             ),
         )
         candidates = ([self.gemini_model] if self.gemini_model else []) + [
@@ -141,14 +141,14 @@ class CloudVisionDetector:
         self.adult_labels = _parse_label_set("ROBOFLOW_ADULT_CLASSES", DEFAULT_ADULT_LABELS)
         self.baby_labels = _parse_label_set("ROBOFLOW_BABY_CLASSES", DEFAULT_BABY_LABELS)
 
-        self._http = httpx.Client(timeout=httpx.Timeout(15.0, connect=5.0))
+        self._http = httpx.Client(timeout=httpx.Timeout(10.0, connect=4.0))
         self._gemini_client = None
 
         if self.gemini_api_key:
             from google import genai
             from google.genai import types as genai_types
             use_vertex = os.getenv("GEMINI_USE_VERTEXAI", "").lower() in ("1", "true", "yes")
-            http_opts = genai_types.HttpOptions(timeout=15000)
+            http_opts = genai_types.HttpOptions(timeout=8000)
             self._gemini_client = (
                 genai.Client(vertexai=True, api_key=self.gemini_api_key, http_options=http_opts)
                 if use_vertex
@@ -245,16 +245,13 @@ class CloudVisionDetector:
                 (max(1, int(w * scale)), max(1, int(h * scale))),
                 interpolation=cv2.INTER_AREA,
             )
-        ok, buf = cv2.imencode(".jpg", send_img, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
+        ok, buf = cv2.imencode(".jpg", send_img, [int(cv2.IMWRITE_JPEG_QUALITY), 65])
         if not ok:
             return []
 
         prompt = (
-            "Detect every person in this image and classify each person strictly as:\n"
-            "- 'baby': infant, baby, toddler, preschooler, or young child\n"
-            "- 'adult': adult, parent, teacher, or caregiver\n"
-            "Return bounding boxes as [ymin, xmin, ymax, xmax] integers normalized to 0..1000. "
-            "If no people are visible, return an empty detections list."
+            "Detect all people as 'baby' (infant/toddler/child) or 'adult' (parent/teacher/caregiver). "
+            "Return box_2d [ymin, xmin, ymax, xmax] normalized 0..1000."
         )
 
         parsed = None
@@ -266,18 +263,36 @@ class CloudVisionDetector:
 
         for model_name in ordered_models:
             try:
-                response = self._gemini_client.models.generate_content(
-                    model=model_name,
-                    contents=[
-                        types.Part.from_bytes(data=buf.tobytes(), mime_type="image/jpeg"),
-                        prompt,
-                    ],
-                    config=types.GenerateContentConfig(
-                        response_mime_type="application/json",
-                        response_schema=_GeminiVisionResponse,
-                        temperature=0.0,
-                    ),
-                )
+                cfg_kwargs: Dict[str, Any] = {
+                    "response_mime_type": "application/json",
+                    "response_schema": _GeminiVisionResponse,
+                    "temperature": 0.0,
+                }
+                if model_name.startswith("gemini-") and hasattr(types, "ThinkingConfig"):
+                    cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
+
+                try:
+                    response = self._gemini_client.models.generate_content(
+                        model=model_name,
+                        contents=[
+                            types.Part.from_bytes(data=buf.tobytes(), mime_type="image/jpeg"),
+                            prompt,
+                        ],
+                        config=types.GenerateContentConfig(**cfg_kwargs),
+                    )
+                except Exception as inner_exc:
+                    if "thinking" in str(inner_exc).lower() and "thinking_config" in cfg_kwargs:
+                        cfg_kwargs.pop("thinking_config", None)
+                        response = self._gemini_client.models.generate_content(
+                            model=model_name,
+                            contents=[
+                                types.Part.from_bytes(data=buf.tobytes(), mime_type="image/jpeg"),
+                                prompt,
+                            ],
+                            config=types.GenerateContentConfig(**cfg_kwargs),
+                        )
+                    else:
+                        raise
                 candidate = response.parsed
                 if candidate is None:
                     raw_json = _extract_json_text(response.text or "")

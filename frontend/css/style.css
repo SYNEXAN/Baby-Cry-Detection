@@ -559,3 +559,27 @@ button.secondary-btn.camera-active:hover:not(:disabled) {
     box-shadow: 0 1px 4px rgba(0, 0, 0, 0.6);
     cursor: pointer;
 }
+
+/* Smooth 30 FPS Live Camera + Canvas BBox Overlay */
+.live-camera-stage {
+    position: relative;
+    width: 100%;
+    height: 100%;
+    background: #000000;
+    overflow: hidden;
+}
+
+.live-camera-stage video {
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+    display: block;
+}
+
+.live-camera-stage canvas {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    pointer-events: none;
+}
