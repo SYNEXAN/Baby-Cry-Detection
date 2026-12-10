@@ -24,6 +24,7 @@ from dotenv import load_dotenv
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
 
 from cloud_audio import CloudAudioAnalyzer, TARGET_SR, extract_audio_from_video
 from cloud_vision import CloudVisionDetector
@@ -222,7 +223,30 @@ def _format_audio_texts(vad: dict, cry: dict, is_camera: bool = False) -> tuple[
     )
 
 
+def _resolve_frontend_dir() -> Optional[Path]:
+    env_dir = os.getenv("FRONTEND_DIR", "").strip()
+    if env_dir and (Path(env_dir) / "index.html").exists():
+        return Path(env_dir).resolve()
+    candidates = [
+        BASE_DIR / "frontend",
+        BASE_DIR.parent / "frontend",
+    ]
+    for path in candidates:
+        if (path / "index.html").exists():
+            return path.resolve()
+    return None
+
+
+FRONTEND_DIR = _resolve_frontend_dir()
+
+
 @app.get("/")
+async def serve_frontend():
+    if FRONTEND_DIR is not None and (FRONTEND_DIR / "index.html").exists():
+        return FileResponse(FRONTEND_DIR / "index.html")
+    return await health_check()
+
+
 @app.get("/health")
 async def health_check():
     vision = get_vision_client()
@@ -538,6 +562,13 @@ async def stream_analysis(request: Request, video_path: str = Query(...)):
             "X-Accel-Buffering": "no",
         },
     )
+
+
+if FRONTEND_DIR is not None:
+    for subdir in ("css", "js", "thumbnails"):
+        sub_path = FRONTEND_DIR / subdir
+        if sub_path.is_dir():
+            app.mount(f"/{subdir}", StaticFiles(directory=str(sub_path)), name=subdir)
 
 
 if __name__ == "__main__":

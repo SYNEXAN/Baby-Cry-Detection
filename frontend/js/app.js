@@ -8,7 +8,12 @@
 // Base URL for Backend API calls (Cloud API Backend on Render/Railway or Localhost).
 // Priority: 1) ?api=https://... query param (saved to localStorage), 2) localStorage, 3) DEFAULT_API_BASE_URL
 // After deploying backend to Render/Railway, update DEFAULT_API_BASE_URL to your permanent HTTPS URL.
-const DEFAULT_API_BASE_URL = "http://localhost:8000";
+const DEFAULT_API_BASE_URL =
+    window.location.protocol.startsWith("http") &&
+    !window.location.hostname.includes("vercel.app") &&
+    window.location.port !== "5500"
+        ? window.location.origin
+        : "https://baby-cry-detection.onrender.com";
 const USE_LEGACY_KAGGLE_GIST = false;
 const GIST_ID = "ec32a46e3fc303212389a970c68466aa";
 const GIST_FILENAME = "babecry_api.json";
@@ -20,9 +25,11 @@ const apiFromQuery = urlParams.get("api");
 if (apiFromQuery) {
     localStorage.setItem("babecry_api_base_url", apiFromQuery.replace(/\/+$/, ""));
 }
-let API_BASE_URL = (
-    localStorage.getItem("babecry_api_base_url") || DEFAULT_API_BASE_URL
-).replace(/\/+$/, "");
+const savedApiUrl = localStorage.getItem("babecry_api_base_url");
+const useSaved =
+    savedApiUrl &&
+    !(window.location.protocol === "https:" && savedApiUrl.startsWith("http://localhost"));
+let API_BASE_URL = (useSaved ? savedApiUrl : DEFAULT_API_BASE_URL).replace(/\/+$/, "");
 
 function extractApiUrlFromGistContent(rawText) {
     if (!rawText) return "";

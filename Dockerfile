@@ -15,10 +15,11 @@ COPY backend/requirements.txt ./requirements.txt
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY backend/ ./
-COPY frontend/VIDEO_TEST/ ./VIDEO_TEST/
+COPY frontend/ ./frontend/
 
 ENV PORT=8000
-ENV VIDEO_TEST_DIR=/app/VIDEO_TEST
+ENV FRONTEND_DIR=/app/frontend
+ENV VIDEO_TEST_DIR=/app/frontend/VIDEO_TEST
 EXPOSE 8000
 
 CMD ["sh", "-c", "uvicorn server:app --host 0.0.0.0 --port ${PORT:-8000}"]
