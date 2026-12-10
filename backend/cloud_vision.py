@@ -107,14 +107,20 @@ class CloudVisionDetector:
         self.gemini_model = os.getenv("GEMINI_VISION_MODEL", os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")).strip()
         self.gemini_max_side = int(os.getenv("GEMINI_VISION_MAX_SIDE", "640"))
         raw_models = os.getenv(
-            "GEMINI_MODELS",
-            "gemini-3.5-flash-lite,gemini-3.5-flash,gemini-3.6-flash",
+            "GEMINI_VISION_MODELS",
+            os.getenv(
+                "GEMINI_MODELS",
+                "gemini-3.5-flash-lite,gemini-3.1-flash-lite,gemma-4-26b-a4b-it,"
+                "gemini-3.8-flash,gemini-3.6-flash,gemini-3.5-flash,gemini-3.7-flash,"
+                "gemini-4-hydrogen,gemma-4-31b-it",
+            ),
         )
         candidates = ([self.gemini_model] if self.gemini_model else []) + [
             m.strip() for m in raw_models.split(",") if m.strip()
         ]
         self.gemini_models = list(dict.fromkeys(candidates))
         self._model_cooldown_until: Dict[str, float] = {}
+        self.last_model_used: str = ""
 
         self.adult_labels = _parse_label_set("ROBOFLOW_ADULT_CLASSES", DEFAULT_ADULT_LABELS)
         self.baby_labels = _parse_label_set("ROBOFLOW_BABY_CLASSES", DEFAULT_BABY_LABELS)
@@ -124,8 +130,14 @@ class CloudVisionDetector:
 
         if self.gemini_api_key:
             from google import genai
+            from google.genai import types as genai_types
             use_vertex = os.getenv("GEMINI_USE_VERTEXAI", "").lower() in ("1", "true", "yes")
-            self._gemini_client = genai.Client(vertexai=True, api_key=self.gemini_api_key) if use_vertex else genai.Client(api_key=self.gemini_api_key)
+            http_opts = genai_types.HttpOptions(timeout=15000)
+            self._gemini_client = (
+                genai.Client(vertexai=True, api_key=self.gemini_api_key, http_options=http_opts)
+                if use_vertex
+                else genai.Client(api_key=self.gemini_api_key, http_options=http_opts)
+            )
 
     @property
     def roboflow_ready(self) -> bool:
@@ -250,11 +262,21 @@ class CloudVisionDetector:
                         temperature=0.0,
                     ),
                 )
+                self.last_model_used = model_name
                 break
             except Exception as exc:
                 last_err = exc
-                self._model_cooldown_until[model_name] = time.monotonic() + 120.0
-                logger.warning("Gemini vision model %s failed (cooldown 120s): %s", model_name, exc)
+                err_str = str(exc)
+                if "404" in err_str or "400" in err_str or "NOT_FOUND" in err_str or "INVALID_ARGUMENT" in err_str:
+                    cooldown = 86400.0
+                elif "429" in err_str or "RESOURCE_EXHAUSTED" in err_str:
+                    cooldown = 1800.0 if ("PerDay" in err_str or "daily" in err_str.lower()) else 65.0
+                elif "503" in err_str or "UNAVAILABLE" in err_str:
+                    cooldown = 30.0
+                else:
+                    cooldown = 45.0
+                self._model_cooldown_until[model_name] = time.monotonic() + cooldown
+                logger.warning("Gemini vision model %s failed (cooldown %.0fs): %s", model_name, cooldown, exc)
         if response is None:
             raise last_err or RuntimeError("All Gemini vision models failed")
 

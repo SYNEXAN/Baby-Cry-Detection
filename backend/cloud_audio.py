@@ -106,21 +106,35 @@ class CloudAudioAnalyzer:
         self.gemini_api_key = os.getenv("GEMINI_API_KEY", "").strip()
         if self.gemini_api_key.startswith("your_"):
             self.gemini_api_key = ""
-        self.gemini_model = os.getenv("GEMINI_AUDIO_MODEL", os.getenv("GEMINI_MODEL", "gemini-3.5-flash"))
+        self.gemini_model = os.getenv("GEMINI_AUDIO_MODEL", os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")).strip()
         raw_models = os.getenv(
-            "GEMINI_MODELS",
-            "gemini-3.5-flash,gemini-3.6-flash,gemini-3.5-flash-lite",
+            "GEMINI_AUDIO_MODELS",
+            os.getenv(
+                "GEMINI_MODELS",
+                "gemini-3.5-flash-lite,gemini-3.1-flash-lite,gemini-3.8-flash,"
+                "gemini-3.6-flash,gemini-3.5-flash,gemini-3.7-flash,gemini-4-hydrogen",
+            ),
         )
-        self.gemini_models = list(dict.fromkeys([m.strip() for m in raw_models.split(",") if m.strip()]))
+        candidates = ([self.gemini_model] if self.gemini_model else []) + [
+            m.strip() for m in raw_models.split(",") if m.strip()
+        ]
+        self.gemini_models = list(dict.fromkeys(candidates))
         self._model_cooldown_until: Dict[str, float] = {}
+        self.last_model_used: str = ""
         self.silence_rms_thresh = float(os.getenv("SILENCE_RMS_THRESH", "0.008"))
         self.cry_conf_thresh = float(os.getenv("CRY_CONF_THRESH", "0.60"))
 
         self._client = None
         if self.gemini_api_key:
             from google import genai
+            from google.genai import types as genai_types
             use_vertex = os.getenv("GEMINI_USE_VERTEXAI", "").lower() in ("1", "true", "yes")
-            self._client = genai.Client(vertexai=True, api_key=self.gemini_api_key) if use_vertex else genai.Client(api_key=self.gemini_api_key)
+            http_opts = genai_types.HttpOptions(timeout=15000)
+            self._client = (
+                genai.Client(vertexai=True, api_key=self.gemini_api_key, http_options=http_opts)
+                if use_vertex
+                else genai.Client(api_key=self.gemini_api_key, http_options=http_opts)
+            )
 
     @property
     def is_configured(self) -> bool:
@@ -193,11 +207,21 @@ class CloudAudioAnalyzer:
                             temperature=0.1,
                         ),
                     )
+                    self.last_model_used = model_name
                     break
                 except Exception as model_exc:
                     last_err = model_exc
-                    self._model_cooldown_until[model_name] = time.monotonic() + 120.0
-                    logger.warning("Gemini audio model %s failed (cooldown 120s): %s", model_name, model_exc)
+                    err_str = str(model_exc)
+                    if "404" in err_str or "400" in err_str or "NOT_FOUND" in err_str or "INVALID_ARGUMENT" in err_str:
+                        cooldown = 86400.0
+                    elif "429" in err_str or "RESOURCE_EXHAUSTED" in err_str:
+                        cooldown = 1800.0 if ("PerDay" in err_str or "daily" in err_str.lower()) else 65.0
+                    elif "503" in err_str or "UNAVAILABLE" in err_str:
+                        cooldown = 30.0
+                    else:
+                        cooldown = 45.0
+                    self._model_cooldown_until[model_name] = time.monotonic() + cooldown
+                    logger.warning("Gemini audio model %s failed (cooldown %.0fs): %s", model_name, cooldown, model_exc)
             if response is None:
                 raise last_err or RuntimeError("All Gemini audio models failed")
 
