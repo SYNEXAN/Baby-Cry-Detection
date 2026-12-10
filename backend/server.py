@@ -1,11 +1,12 @@
 """
 Lightweight Cloud API Backend Server for BabeCry (No PyTorch / No GPU / No Kaggle)
-- Vision: Roboflow Hosted Serverless Inference API (with optional Gemini Vision fallback)
-- Audio: NumPy RMS VAD Gate + Google Gemini 2.5 Flash Audio Cry & Cause Classifier
+- Vision: Google Gemini Vision API with Multi-Frame Batching (384px JPEG q55) + optional Roboflow
+- Audio: NumPy RMS VAD Gate + Google Gemini Audio Cry & Cause Classifier (1-shot for short videos)
+- Quota: Shared GeminiQuotaManager with usage_metadata token tracking & exact 429 retryDelay cooldown
 
 Usage:
     cd backend
-    cp .env.example .env   # fill ROBOFLOW_API_KEY, ROBOFLOW_MODEL_ID, GEMINI_API_KEY
+    cp .env.example .env   # fill GEMINI_API_KEY
     uvicorn server:app --host 0.0.0.0 --port 8000
 """
 
@@ -16,7 +17,7 @@ import json
 import os
 import time
 from pathlib import Path
-from typing import AsyncGenerator, Optional
+from typing import AsyncGenerator, List, Optional
 
 import cv2
 import numpy as np
@@ -29,6 +30,7 @@ from fastapi.staticfiles import StaticFiles
 
 from cloud_audio import CloudAudioAnalyzer, TARGET_SR, extract_audio_from_video
 from cloud_vision import CloudVisionDetector, draw_detection_boxes
+from gemini_quota import SHARED_QUOTA_MANAGER
 
 BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env")
@@ -59,18 +61,20 @@ TEMP_UPLOADS.mkdir(parents=True, exist_ok=True)
 # Configurable inference parameters
 CONF_THRESH = float(os.getenv("CONF_THRESH", "0.55"))
 IOU_THRESH = float(os.getenv("IOU_THRESH", "0.45"))
-MAX_FRAME_WIDTH = int(os.getenv("MAX_FRAME_WIDTH", "512"))
-CLOUD_VIDEO_FPS = float(os.getenv("CLOUD_VIDEO_FPS", "1.0"))
-VIDEO_CONCURRENCY = max(1, min(6, int(os.getenv("VIDEO_CONCURRENCY", "3"))))
-AUDIO_WINDOW_SEC = float(os.getenv("AUDIO_WINDOW_SEC", "2.5"))
-AUDIO_COOLDOWN_SEC = float(os.getenv("AUDIO_COOLDOWN_SEC", "2.5"))
+MAX_FRAME_WIDTH = int(os.getenv("MAX_FRAME_WIDTH", "384"))
+CLOUD_VIDEO_FPS = float(os.getenv("CLOUD_VIDEO_FPS", "0.8"))
+VIDEO_BATCH_SIZE = max(1, min(6, int(os.getenv("VIDEO_BATCH_SIZE", "4"))))
+VIDEO_CONCURRENCY = max(1, min(4, int(os.getenv("VIDEO_CONCURRENCY", "2"))))
+AUDIO_WINDOW_SEC = float(os.getenv("AUDIO_WINDOW_SEC", "5.0"))
+AUDIO_SINGLE_SHOT_MAX_SEC = float(os.getenv("AUDIO_SINGLE_SHOT_MAX_SEC", "25.0"))
+AUDIO_COOLDOWN_SEC = float(os.getenv("AUDIO_COOLDOWN_SEC", "3.0"))
 ADULT_CONFIRM_FRAMES = int(os.getenv("ADULT_CONFIRM_FRAMES", "3"))
 ALONE_GRACE_FRAMES = int(os.getenv("ALONE_GRACE_FRAMES", "3"))
 
 app = FastAPI(
     title="BabeCry Cloud API Backend",
-    description="Lightweight Cloud-API Multi-Modal Infant Safety & Cry Analysis API (Roboflow + Gemini)",
-    version="2.0.0",
+    description="Lightweight Cloud-API Multi-Modal Infant Safety & Cry Analysis API (Gemini Batch Vision + Audio)",
+    version="2.1.0",
 )
 
 app.add_middleware(
@@ -155,6 +159,27 @@ def _resolve_media_path(rel_path: str) -> Path:
     if not target.exists():
         raise HTTPException(status_code=404, detail="Tap tin video khong ton tai.")
     return target
+
+
+def _normalize_boxes(boxes: List[dict], fw: int, fh: int) -> List[dict]:
+    w = max(1, fw)
+    h = max(1, fh)
+    out = []
+    for b in boxes:
+        item = {
+            "role": b["role"],
+            "conf": round(float(b["conf"]), 3),
+            "x1": round(b["coords"][0] / w, 4),
+            "y1": round(b["coords"][1] / h, 4),
+            "x2": round(b["coords"][2] / w, 4),
+            "y2": round(b["coords"][3] / h, 4),
+        }
+        if b.get("age") is not None:
+            item["age"] = int(round(b["age"]))
+        if b.get("track_id") is not None:
+            item["track_id"] = int(b["track_id"])
+        out.append(item)
+    return out
 
 
 def _build_fusion_status(
@@ -259,8 +284,17 @@ async def health_check():
         "vision_provider": vision.active_provider,
         "roboflow_configured": vision.roboflow_ready,
         "gemini_configured": audio.is_configured,
+        "video_batch_size": VIDEO_BATCH_SIZE,
+        "video_concurrency": VIDEO_CONCURRENCY,
         "video_test_dir": str(VIDEO_TEST_DIR),
+        "quota": SHARED_QUOTA_MANAGER.get_status(),
     })
+
+
+@app.get("/api/quota")
+async def get_quota_status():
+    """Local Gemini token/request usage and live cooldown status per model."""
+    return JSONResponse(content=SHARED_QUOTA_MANAGER.get_status())
 
 
 @app.get("/api/examples")
@@ -318,7 +352,7 @@ async def analyze_live_frame(
     dt_sec: float = Form(0.5),
     overlay_only: int = Form(0),
 ):
-    """Real-time single-frame + rolling-audio analysis using Roboflow + Gemini APIs."""
+    """Real-time single-frame + rolling-audio analysis using Gemini / Roboflow APIs."""
     img_bytes = await frame.read()
     np_arr = np.frombuffer(img_bytes, dtype=np.uint8)
     img_bgr = cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
@@ -371,7 +405,13 @@ async def analyze_live_frame(
         asyncio.create_task(_bg_audio(audio_np))
 
     annotated_bgr, metrics = await loop.run_in_executor(
-        None, lambda: vision.detect_frame(img_bgr, conf_thresh=CONF_THRESH, iou_thresh=IOU_THRESH)
+        None,
+        lambda: vision.detect_frame(
+            img_bgr,
+            conf_thresh=CONF_THRESH,
+            iou_thresh=IOU_THRESH,
+            draw_boxes=not bool(overlay_only),
+        ),
     )
 
     if tracker.last_vad is not None and tracker.last_cry is not None:
@@ -387,17 +427,7 @@ async def analyze_live_frame(
         frame_b64 = base64.b64encode(buffer.tobytes()).decode("utf-8")
 
     fh, fw = img_bgr.shape[:2]
-    norm_boxes = [
-        {
-            "role": b["role"],
-            "conf": round(float(b["conf"]), 3),
-            "x1": round(b["coords"][0] / max(1, fw), 4),
-            "y1": round(b["coords"][1] / max(1, fh), 4),
-            "x2": round(b["coords"][2] / max(1, fw), 4),
-            "y2": round(b["coords"][3] / max(1, fh), 4),
-        }
-        for b in metrics.get("boxes", [])
-    ]
+    norm_boxes = _normalize_boxes(metrics.get("boxes", []), fw, fh)
 
     cur_baby = metrics["baby_count"]
     cur_adult = metrics["adult_count"]
@@ -422,6 +452,7 @@ async def analyze_live_frame(
         "frame_b64": frame_b64,
         "boxes": norm_boxes,
         "vision_ok": metrics.get("vision_ok", True),
+        "model_used": metrics.get("model", ""),
         "is_alone": confirmed_alone,
         "badge": fusion["badge"],
         "color": fusion["color"],
@@ -435,8 +466,18 @@ async def analyze_live_frame(
 
 
 @app.get("/api/analyze/stream")
-async def stream_analysis(request: Request, video_path: str = Query(...)):
-    """SSE endpoint streaming annotated frames and Cloud API fusion metrics for a video."""
+async def stream_analysis(
+    request: Request,
+    video_path: str = Query(...),
+    overlay_only: int = Query(1),
+):
+    """
+    Fast SSE endpoint streaming Cloud API fusion metrics for a video:
+    - Parallel audio extraction (non-blocking)
+    - Fast cap.grab() frame skipping
+    - Multi-frame batching (VIDEO_BATCH_SIZE frames per Gemini Vision call)
+    - Lightweight JSON boxes overlay by default (overlay_only=1) for 30 FPS frontend playback
+    """
     clean_path = _resolve_media_path(video_path)
     vision = get_vision_client()
     audio_analyzer = get_audio_client()
@@ -449,13 +490,26 @@ async def stream_analysis(request: Request, video_path: str = Query(...)):
             yield f"data: {json.dumps({'event': 'done'})}\n\n"
             return
 
+        # Kick off audio extraction in parallel right away (never blocks first vision batch)
+        audio_extract_fut = loop.run_in_executor(
+            None, lambda: extract_audio_from_video(str(clean_path), TARGET_SR)
+        )
+        full_audio: Optional[np.ndarray] = None
+        audio_extracted = False
+        short_video_audio_triggered = False
+
         try:
             fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
             total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
-            frame_step = max(1, int(round(fps / max(0.2, CLOUD_VIDEO_FPS))))
-
-            # Extract full audio once via ffmpeg (very fast, pure CPU)
-            full_audio = await loop.run_in_executor(None, lambda: extract_audio_from_video(str(clean_path), TARGET_SR))
+            video_duration_sec = (total_frames / fps) if total_frames > 0 else 0.0
+            is_onnx = vision.active_provider == "onnx"
+            if is_onnx and vision._onnx_detector is not None:
+                vision._onnx_detector.reset_tracks()
+            effective_fps = max(2.0, CLOUD_VIDEO_FPS) if is_onnx else CLOUD_VIDEO_FPS
+            effective_batch_size = 1 if is_onnx else VIDEO_BATCH_SIZE
+            effective_concurrency = 1 if is_onnx else VIDEO_CONCURRENCY
+            frame_step = max(1, int(round(fps / max(0.2, effective_fps))))
+            is_short_video = video_duration_sec > 0 and video_duration_sec <= AUDIO_SINGLE_SHOT_MAX_SEC
 
             tracker = AloneStateTracker()
             prev_time_sec = 0.0
@@ -469,18 +523,22 @@ async def stream_analysis(request: Request, video_path: str = Query(...)):
 
             frame_idx = 0
             eof = False
-            pending = deque()
+            pending_batches = deque()
 
             def _read_next_sampled():
                 nonlocal frame_idx, prev_time_sec, eof
                 while True:
-                    ret, f_bgr = cap.read()
-                    if not ret:
+                    # Use fast cap.grab() for skipped frames; decode BGR only on sampled frames
+                    if not cap.grab():
                         eof = True
                         return None
                     frame_idx += 1
                     if (frame_idx - 1) % frame_step != 0:
                         continue
+                    ret, f_bgr = cap.retrieve()
+                    if not ret or f_bgr is None:
+                        eof = True
+                        return None
                     h, w = f_bgr.shape[:2]
                     if w > MAX_FRAME_WIDTH:
                         scale = MAX_FRAME_WIDTH / float(w)
@@ -490,33 +548,65 @@ async def stream_analysis(request: Request, video_path: str = Query(...)):
                     prev_time_sec = cur_t
                     return (frame_idx, cur_t, dt, f_bgr)
 
-            def _fill_pending():
-                while not eof and len(pending) < VIDEO_CONCURRENCY:
+            def _read_next_batch():
+                items = []
+                while not eof and len(items) < effective_batch_size:
                     item = _read_next_sampled()
                     if item is None:
                         break
-                    f_i, f_t, f_dt, f_bgr = item
+                    items.append(item)
+                return items
+
+            def _fill_pending_batches():
+                while not eof and len(pending_batches) < effective_concurrency:
+                    batch_items = _read_next_batch()
+                    if not batch_items:
+                        break
+                    batch_frames = [it[3] for it in batch_items]
+                    need_draw = not bool(overlay_only)
                     fut = loop.run_in_executor(
-                        None, lambda img=f_bgr: vision.detect_frame(img, conf_thresh=CONF_THRESH, iou_thresh=IOU_THRESH)
+                        None,
+                        lambda imgs=batch_frames, draw=need_draw: vision.detect_frames_batch(
+                            imgs,
+                            conf_thresh=CONF_THRESH,
+                            iou_thresh=IOU_THRESH,
+                            draw_boxes=draw,
+                        ),
                     )
-                    pending.append((f_i, f_t, f_dt, f_bgr, fut))
+                    pending_batches.append((batch_items, fut))
 
-            _fill_pending()
-            while pending:
-                if await request.is_disconnected():
-                    for _, _, _, _, fut in pending:
-                        fut.cancel()
-                    break
+            def _maybe_trigger_audio(cur_t: float):
+                nonlocal full_audio, audio_extracted, short_video_audio_triggered, last_audio_bucket
+                if not audio_extracted and audio_extract_fut.done():
+                    audio_extracted = True
+                    try:
+                        full_audio = audio_extract_fut.result()
+                    except Exception:
+                        full_audio = None
 
-                cur_fidx, cur_t, dt, frame_bgr, fut = pending.popleft()
+                if full_audio is None or tracker.audio_in_flight:
+                    return
 
-                # Trigger Gemini Audio in background (NON-BLOCKING) so video stream never stalls!
+                if is_short_video:
+                    if short_video_audio_triggered:
+                        return
+                    short_video_audio_triggered = True
+                    tracker.audio_in_flight = True
+
+                    async def _bg_short_audio(audio_arr: np.ndarray):
+                        try:
+                            vad_res, cry_res = await loop.run_in_executor(
+                                None, lambda: audio_analyzer.analyze_video_audio_smart(audio_arr, TARGET_SR)
+                            )
+                            tracker.last_vad, tracker.last_cry = vad_res, cry_res
+                        finally:
+                            tracker.audio_in_flight = False
+
+                    asyncio.create_task(_bg_short_audio(full_audio))
+                    return
+
                 audio_bucket = int(cur_t // AUDIO_WINDOW_SEC)
-                if (
-                    full_audio is not None
-                    and audio_bucket != last_audio_bucket
-                    and not tracker.audio_in_flight
-                ):
+                if audio_bucket != last_audio_bucket:
                     last_audio_bucket = audio_bucket
                     end_sample = int(min(full_audio.size, max(TARGET_SR * AUDIO_WINDOW_SEC, cur_t * TARGET_SR)))
                     start_sample = int(max(0, end_sample - TARGET_SR * AUDIO_WINDOW_SEC))
@@ -534,83 +624,113 @@ async def stream_analysis(request: Request, video_path: str = Query(...)):
 
                     asyncio.create_task(_bg_stream_audio(audio_chunk))
 
-                # Keep pipeline full while awaiting the oldest in-flight frame
-                _fill_pending()
+            _fill_pending_batches()
+            while pending_batches:
+                if await request.is_disconnected():
+                    for _, fut in pending_batches:
+                        fut.cancel()
+                    break
 
-                annotated_bgr, metrics = await fut
-                if metrics.get("vision_ok", True):
-                    last_valid_boxes = metrics.get("boxes", [])
-                    consecutive_vision_errors = 0
-                    cur_baby = metrics["baby_count"]
-                    cur_adult = metrics["adult_count"]
-                else:
-                    consecutive_vision_errors += 1
-                    if last_valid_boxes and consecutive_vision_errors <= 2:
-                        annotated_bgr = draw_detection_boxes(frame_bgr, last_valid_boxes)
-                        cur_baby = sum(1 for b in last_valid_boxes if b["role"] == "baby")
-                        cur_adult = sum(1 for b in last_valid_boxes if b["role"] == "adult")
-                    else:
+                batch_items, fut = pending_batches.popleft()
+                _maybe_trigger_audio(batch_items[0][1])
+
+                # Keep batch pipeline saturated while awaiting the oldest in-flight batch
+                _fill_pending_batches()
+
+                batch_results = await fut
+                _maybe_trigger_audio(batch_items[-1][1])
+
+                for (cur_fidx, cur_t, dt, frame_bgr), (annotated_bgr, metrics) in zip(batch_items, batch_results):
+                    if await request.is_disconnected():
+                        break
+
+                    if metrics.get("vision_ok", True):
+                        active_boxes = metrics.get("boxes", [])
+                        last_valid_boxes = active_boxes
+                        consecutive_vision_errors = 0
                         cur_baby = metrics["baby_count"]
                         cur_adult = metrics["adult_count"]
+                    else:
+                        consecutive_vision_errors += 1
+                        if last_valid_boxes and consecutive_vision_errors <= 3:
+                            active_boxes = last_valid_boxes
+                            if not overlay_only:
+                                annotated_bgr = draw_detection_boxes(frame_bgr, last_valid_boxes)
+                            cur_baby = sum(1 for b in last_valid_boxes if b["role"] == "baby")
+                            cur_adult = sum(1 for b in last_valid_boxes if b["role"] == "adult")
+                        else:
+                            active_boxes = metrics.get("boxes", [])
+                            cur_baby = metrics["baby_count"]
+                            cur_adult = metrics["adult_count"]
 
-                if tracker.last_vad is not None and tracker.last_cry is not None:
-                    vad, cry = tracker.last_vad, tracker.last_cry
+                    if tracker.last_vad is not None and tracker.last_cry is not None:
+                        vad, cry = tracker.last_vad, tracker.last_cry
 
-                max_baby = max(max_baby, cur_baby)
-                confirmed_alone, alone_dur = tracker.update(cur_baby, cur_adult, dt)
+                    max_baby = max(max_baby, cur_baby)
+                    confirmed_alone, alone_dur = tracker.update(cur_baby, cur_adult, dt)
 
-                sampled_count += 1
-                if confirmed_alone:
-                    unattended_samples += 1
-                unattended_pct = (unattended_samples / max(1, sampled_count)) * 100.0
+                    sampled_count += 1
+                    if confirmed_alone:
+                        unattended_samples += 1
+                    unattended_pct = (unattended_samples / max(1, sampled_count)) * 100.0
 
-                ok, buffer = cv2.imencode(".jpg", annotated_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
-                if not ok:
-                    continue
+                    fh, fw = frame_bgr.shape[:2]
+                    norm_boxes = _normalize_boxes(active_boxes, fw, fh)
 
-                frame_b64 = base64.b64encode(buffer.tobytes()).decode("utf-8")
-                fusion = _build_fusion_status(
-                    confirmed_alone=confirmed_alone,
-                    alone_dur=alone_dur,
-                    cur_baby=cur_baby,
-                    has_confirmed_adult=tracker.has_confirmed_adult,
-                    is_crying=vad["is_cry"],
-                    cause_str=cry["vietnamese_cause"],
-                    max_baby=max_baby,
-                )
+                    frame_b64 = ""
+                    if not overlay_only:
+                        ok, buffer = cv2.imencode(".jpg", annotated_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
+                        if not ok:
+                            continue
+                        frame_b64 = base64.b64encode(buffer.tobytes()).decode("utf-8")
 
-                pct_done = min(100, int((cur_fidx / max(1, total_frames)) * 100)) if total_frames > 0 else 0
-                badge_title = f"[{fusion['badge']}] {fusion['title']} ({pct_done}%)"
-                vision_text = (
-                    f"Khung hình {cur_fidx}/{total_frames} | "
-                    f"Trẻ em: {cur_baby} | Người lớn: {cur_adult} | "
-                    f"Một mình: {alone_dur:.1f}s ({unattended_pct:.0f}%)"
-                )
-                audio_text, cause_text = _format_audio_texts(vad, cry, is_camera=False)
+                    fusion = _build_fusion_status(
+                        confirmed_alone=confirmed_alone,
+                        alone_dur=alone_dur,
+                        cur_baby=cur_baby,
+                        has_confirmed_adult=tracker.has_confirmed_adult,
+                        is_crying=vad["is_cry"],
+                        cause_str=cry["vietnamese_cause"],
+                        max_baby=max_baby,
+                    )
 
-                payload = {
-                    "event": "step",
-                    "frame_b64": frame_b64,
-                    "frame_idx": cur_fidx,
-                    "total_frames": total_frames,
-                    "pct_done": pct_done,
-                    "current_time_sec": round(cur_t, 2),
-                    "badge": fusion["badge"],
-                    "color": fusion["color"],
-                    "title": badge_title,
-                    "description": fusion["description"],
-                    "vision_text": vision_text,
-                    "audio_text": audio_text,
-                    "cause_text": cause_text,
-                    "probabilities": cry.get("probabilities", {}),
-                }
-                yield f"data: {json.dumps(payload)}\n\n"
-                await asyncio.sleep(0.01)
+                    pct_done = min(100, int((cur_fidx / max(1, total_frames)) * 100)) if total_frames > 0 else 0
+                    badge_title = f"[{fusion['badge']}] {fusion['title']} ({pct_done}%)"
+                    vision_text = (
+                        f"Khung hình {cur_fidx}/{total_frames} | "
+                        f"Trẻ em: {cur_baby} | Người lớn: {cur_adult} | "
+                        f"Một mình: {alone_dur:.1f}s ({unattended_pct:.0f}%)"
+                    )
+                    audio_text, cause_text = _format_audio_texts(vad, cry, is_camera=False)
+
+                    payload = {
+                        "event": "step",
+                        "frame_b64": frame_b64,
+                        "boxes": norm_boxes,
+                        "vision_ok": metrics.get("vision_ok", True),
+                        "model_used": metrics.get("model", ""),
+                        "frame_idx": cur_fidx,
+                        "total_frames": total_frames,
+                        "pct_done": pct_done,
+                        "current_time_sec": round(cur_t, 2),
+                        "badge": fusion["badge"],
+                        "color": fusion["color"],
+                        "title": badge_title,
+                        "description": fusion["description"],
+                        "vision_text": vision_text,
+                        "audio_text": audio_text,
+                        "cause_text": cause_text,
+                        "probabilities": cry.get("probabilities", {}),
+                    }
+                    yield f"data: {json.dumps(payload)}\n\n"
+                    await asyncio.sleep(0.005)
 
             if not await request.is_disconnected():
                 yield f"data: {json.dumps({'event': 'done'})}\n\n"
         finally:
             cap.release()
+            if not audio_extract_fut.done():
+                audio_extract_fut.cancel()
 
     return StreamingResponse(
         sse_generator(),
@@ -628,6 +748,9 @@ if FRONTEND_DIR is not None:
         sub_path = FRONTEND_DIR / subdir
         if sub_path.is_dir():
             app.mount(f"/{subdir}", StaticFiles(directory=str(sub_path)), name=subdir)
+
+if VIDEO_TEST_DIR.is_dir():
+    app.mount("/VIDEO_TEST", StaticFiles(directory=str(VIDEO_TEST_DIR)), name="VIDEO_TEST")
 
 
 if __name__ == "__main__":

@@ -416,7 +416,9 @@ function drawCameraOverlayBoxes(boxes) {
 
         const isAdult = b.role === "adult";
         const color = isAdult ? "#00FFA3" : "#FF3232";
-        const label = `${isAdult ? "NGUOI LON" : "TRE EM"} ${Math.round((b.conf || 0.85) * 100)}%`;
+        const idStr = (typeof b.track_id === "number") ? ` #${b.track_id}` : "";
+        const ageStr = (typeof b.age === "number" && Number.isFinite(b.age)) ? ` ~${Math.round(b.age)}t` : "";
+        const label = `${isAdult ? "NGUOI LON" : "TRE EM"}${idStr}${ageStr} ${Math.round((b.conf || 0.85) * 100)}%`;
 
         ctx.strokeStyle = color;
         ctx.strokeRect(x1, y1, bw, bh);
@@ -714,12 +716,28 @@ function stopOutputAudio(resetTime = false) {
 }
 
 // 4. Reset Outputs
+function stopVideoOverlayLoop() {
+    if (videoOverlayRaf) {
+        cancelAnimationFrame(videoOverlayRaf);
+        videoOverlayRaf = null;
+    }
+}
+
 function resetOutputs() {
     stopOutputAudio(true);
+    stopVideoOverlayLoop();
+    isVideoOverlayMode = false;
+    lastOverlayStepIdx = -1;
     outputFrame.style.display = "none";
     outputFrame.src = "";
     const liveStage = document.getElementById("liveCameraStage");
+    const liveVid = document.getElementById("liveOutputVideo");
     if (liveStage && !isCameraActive) {
+        if (liveVid) {
+            liveVid.pause();
+            liveVid.removeAttribute("src");
+            liveVid.load();
+        }
         liveStage.style.display = "none";
         clearCameraOverlay();
     }
@@ -761,6 +779,9 @@ let currentPlayIdx = 0;
 let isPlaybackStarted = false;
 let isPaused = false;
 let isUserDraggingSeekBar = false;
+let isVideoOverlayMode = false;
+let videoOverlayRaf = null;
+let lastOverlayStepIdx = -1;
 
 // Time formatting helper: m:ss (matches native video controls)
 function formatTime(seconds) {
@@ -809,6 +830,9 @@ function startAnalysis() {
     stopBtn.disabled = false;
 
     // Reset buffer state
+    stopVideoOverlayLoop();
+    isVideoOverlayMode = false;
+    lastOverlayStepIdx = -1;
     bufferedSteps = [];
     currentPlayIdx = 0;
     isPlaybackStarted = false;
@@ -840,13 +864,25 @@ function startAnalysis() {
     statusBanner.style.color = "#FFFFFF";
     statusBanner.innerHTML = `
         <div class="banner-title">[TRỰC TIẾP] Đang phân tích video...</div>
-        <div class="banner-desc">Khung hình kết quả sẽ hiển thị ngay khi backend xử lý xong khung hình đầu tiên.</div>
+        <div class="banner-desc">Khung hình kết quả sẽ hiển thị ngay khi backend xử lý xong batch đầu tiên.</div>
     `;
 
-    const streamUrl = `${API_BASE_URL}/api/analyze/stream?video_path=${encodeURIComponent(currentVideoPath)}`;
-    const mediaUrl = `${API_BASE_URL}/api/video?path=${encodeURIComponent(currentVideoPath)}`;
+    const streamUrl = `${API_BASE_URL}/api/analyze/stream?video_path=${encodeURIComponent(currentVideoPath)}&overlay_only=1`;
+    const mediaUrl = currentVideoPath.startsWith("VIDEO_TEST/")
+        ? currentVideoPath
+        : `${API_BASE_URL}/api/video?path=${encodeURIComponent(currentVideoPath)}`;
     if (inputVideo && !inputVideo.paused) {
         inputVideo.pause();
+    }
+
+    // Preload native output video for smooth 30 FPS canvas overlay playback
+    const liveVid = document.getElementById("liveOutputVideo");
+    if (liveVid) {
+        liveVid.srcObject = null;
+        liveVid.muted = false;
+        liveVid.src = mediaUrl;
+        liveVid.currentTime = 0;
+        liveVid.load();
     }
     prepareOutputAudio(mediaUrl);
     eventSource = new EventSource(streamUrl);
@@ -863,7 +899,7 @@ function startAnalysis() {
                     eventSource.close();
                     eventSource = null;
                 }
-                if (outputControls) {
+                if (outputControls && !isVideoOverlayMode) {
                     outSeekbar.max = Math.max(1, bufferedSteps.length - 1);
                 }
                 return;
@@ -872,8 +908,9 @@ function startAnalysis() {
             if (data.event === "step") {
                 bufferedSteps.push(data);
                 if (!isPlaybackStarted) {
+                    isVideoOverlayMode = Array.isArray(data.boxes) && !data.frame_b64;
                     startPlayback();
-                } else {
+                } else if (!isVideoOverlayMode) {
                     outSeekbar.max = Math.max(1, bufferedSteps.length - 1);
                 }
             }
@@ -894,15 +931,86 @@ function startAnalysis() {
     };
 }
 
-// 6. Playback from Buffer
+// 6. Playback from Buffer (30 FPS Canvas Overlay or Base64 Fallback)
+function findStepIndexForTime(timeSec) {
+    if (bufferedSteps.length === 0) return -1;
+    let bestIdx = 0;
+    for (let i = 0; i < bufferedSteps.length; i++) {
+        const t = bufferedSteps[i].current_time_sec || 0;
+        if (t <= timeSec + 0.35) {
+            bestIdx = i;
+        } else {
+            break;
+        }
+    }
+    return bestIdx;
+}
+
+function renderStepMetadata(data) {
+    statusBanner.className = "status-banner active";
+    statusBanner.style.backgroundColor = data.color || "#059669";
+    statusBanner.style.color = "#FFFFFF";
+    statusBanner.innerHTML = `
+        <div class="banner-title">${data.title}</div>
+        <div class="banner-desc">${data.description}</div>
+    `;
+
+    visionStatus.textContent = data.vision_text;
+    audioStatus.textContent = data.audio_text;
+    causeStatus.textContent = data.cause_text;
+}
+
+function runVideoOverlayTick() {
+    if (!isVideoOverlayMode || isCameraActive) return;
+    const liveVid = document.getElementById("liveOutputVideo");
+    if (!liveVid) return;
+
+    const curTime = liveVid.currentTime || 0;
+    const dur = (Number.isFinite(liveVid.duration) && liveVid.duration > 0)
+        ? liveVid.duration
+        : ((inputVideo && Number.isFinite(inputVideo.duration)) ? inputVideo.duration : 0);
+
+    const idx = findStepIndexForTime(curTime);
+    if (idx >= 0) {
+        const step = bufferedSteps[idx];
+        drawCameraOverlayBoxes(step.boxes || []);
+        if (idx !== lastOverlayStepIdx) {
+            lastOverlayStepIdx = idx;
+            renderStepMetadata(step);
+        }
+    }
+
+    if (outSeekbar && dur > 0) {
+        outSeekbar.max = Math.round(dur * 10);
+        if (!isUserDraggingSeekBar) {
+            outSeekbar.value = Math.round(curTime * 10);
+        }
+    }
+    if (outTimeText) {
+        outTimeText.textContent = `${formatTime(curTime)} / ${formatTime(dur)}`;
+    }
+
+    if (!isPaused && !liveVid.ended) {
+        videoOverlayRaf = requestAnimationFrame(runVideoOverlayTick);
+    } else if (liveVid.ended) {
+        pausePlayback();
+    }
+}
+
 function startPlayback() {
     if (isPlaybackStarted) return;
     isPlaybackStarted = true;
 
     resultPlaceholder.style.display = "none";
-    outputFrame.style.display = "block";
-    if (outSeekbar) {
-        outSeekbar.max = Math.max(1, bufferedSteps.length - 1);
+    if (isVideoOverlayMode) {
+        const liveStage = document.getElementById("liveCameraStage");
+        outputFrame.style.display = "none";
+        if (liveStage) liveStage.style.display = "block";
+    } else {
+        outputFrame.style.display = "block";
+        if (outSeekbar) {
+            outSeekbar.max = Math.max(1, bufferedSteps.length - 1);
+        }
     }
 
     resumePlayback();
@@ -913,11 +1021,7 @@ function resumePlayback() {
     isPaused = false;
     if (playbackInterval) {
         clearInterval(playbackInterval);
-    }
-
-    // If reached end, restart from beginning
-    if (currentPlayIdx >= bufferedSteps.length) {
-        currentPlayIdx = 0;
+        playbackInterval = null;
     }
 
     if (iconPlay && iconPause) {
@@ -929,6 +1033,25 @@ function resumePlayback() {
     }
     if (resultViewer) {
         resultViewer.classList.add("playing");
+    }
+
+    if (isVideoOverlayMode) {
+        const liveVid = document.getElementById("liveOutputVideo");
+        if (liveVid) {
+            if (liveVid.ended) {
+                liveVid.currentTime = 0;
+                lastOverlayStepIdx = -1;
+            }
+            liveVid.play().catch(() => {});
+        }
+        stopVideoOverlayLoop();
+        videoOverlayRaf = requestAnimationFrame(runVideoOverlayTick);
+        return;
+    }
+
+    // If reached end, restart from beginning
+    if (currentPlayIdx >= bufferedSteps.length) {
+        currentPlayIdx = 0;
     }
 
     const scheduleNextFrame = () => {
@@ -963,6 +1086,11 @@ function resumePlayback() {
 function pausePlayback() {
     isPaused = true;
     stopOutputAudio(false);
+    stopVideoOverlayLoop();
+    if (isVideoOverlayMode) {
+        const liveVid = document.getElementById("liveOutputVideo");
+        if (liveVid && !liveVid.paused) liveVid.pause();
+    }
     if (playbackInterval) {
         clearInterval(playbackInterval);
         playbackInterval = null;
@@ -980,24 +1108,20 @@ function pausePlayback() {
 }
 
 function renderStep(data) {
-    outputFrame.src = `data:image/jpeg;base64,${data.frame_b64}`;
-
-    statusBanner.className = "status-banner active";
-    statusBanner.style.backgroundColor = data.color || "#059669";
-    statusBanner.style.color = "#FFFFFF";
-    statusBanner.innerHTML = `
-        <div class="banner-title">${data.title}</div>
-        <div class="banner-desc">${data.description}</div>
-    `;
-
-    visionStatus.textContent = data.vision_text;
-    audioStatus.textContent = data.audio_text;
-    causeStatus.textContent = data.cause_text;
+    if (data.frame_b64) {
+        outputFrame.src = `data:image/jpeg;base64,${data.frame_b64}`;
+    }
+    renderStepMetadata(data);
 }
 
 // 7. Stop Analysis
 function stopAnalysis() {
     stopOutputAudio(true);
+    stopVideoOverlayLoop();
+    if (isVideoOverlayMode) {
+        const liveVid = document.getElementById("liveOutputVideo");
+        if (liveVid && !liveVid.paused) liveVid.pause();
+    }
     if (eventSource) {
         eventSource.close();
         eventSource = null;
@@ -1056,6 +1180,18 @@ inputVideo.addEventListener("loadedmetadata", () => {
     }
 });
 
+const liveCameraStageEl = document.getElementById("liveCameraStage");
+if (liveCameraStageEl) {
+    liveCameraStageEl.addEventListener("click", () => {
+        if (isCameraActive || !isVideoOverlayMode) return;
+        if (isPaused) {
+            resumePlayback();
+        } else {
+            pausePlayback();
+        }
+    });
+}
+
 const outMuteBtn = document.getElementById("outMuteBtn");
 const iconVolOn = document.getElementById("iconVolOn");
 const iconVolOff = document.getElementById("iconVolOff");
@@ -1063,11 +1199,15 @@ if (outMuteBtn) {
     outMuteBtn.addEventListener("click", (e) => {
         e.stopPropagation();
         const audioEl = getOutputAudioEl();
-        if (!audioEl) return;
-        audioEl.muted = !audioEl.muted;
+        const liveVid = document.getElementById("liveOutputVideo");
+        const nextMuted = isVideoOverlayMode && liveVid
+            ? !liveVid.muted
+            : (audioEl ? !audioEl.muted : false);
+        if (audioEl) audioEl.muted = nextMuted;
+        if (liveVid && !isCameraActive) liveVid.muted = nextMuted;
         if (iconVolOn && iconVolOff) {
-            iconVolOn.style.display = audioEl.muted ? "none" : "block";
-            iconVolOff.style.display = audioEl.muted ? "block" : "none";
+            iconVolOn.style.display = nextMuted ? "none" : "block";
+            iconVolOff.style.display = nextMuted ? "block" : "none";
         }
     });
 }
@@ -1086,6 +1226,22 @@ if (outFullscreenBtn) {
 
 outSeekbar.addEventListener("input", () => {
     isUserDraggingSeekBar = true;
+    if (isVideoOverlayMode) {
+        const liveVid = document.getElementById("liveOutputVideo");
+        const targetSec = parseFloat(outSeekbar.value) / 10.0;
+        if (liveVid && Number.isFinite(targetSec)) {
+            liveVid.currentTime = targetSec;
+            const idx = findStepIndexForTime(targetSec);
+            if (idx >= 0) {
+                drawCameraOverlayBoxes(bufferedSteps[idx].boxes || []);
+                renderStepMetadata(bufferedSteps[idx]);
+                lastOverlayStepIdx = idx;
+            }
+            const dur = Number.isFinite(liveVid.duration) ? liveVid.duration : 0;
+            if (outTimeText) outTimeText.textContent = `${formatTime(targetSec)} / ${formatTime(dur)}`;
+        }
+        return;
+    }
     const idx = parseInt(outSeekbar.value, 10);
     if (idx >= 0 && idx < bufferedSteps.length) {
         const step = bufferedSteps[idx];
@@ -1096,6 +1252,14 @@ outSeekbar.addEventListener("input", () => {
 
 outSeekbar.addEventListener("change", () => {
     isUserDraggingSeekBar = false;
+    if (isVideoOverlayMode) {
+        const liveVid = document.getElementById("liveOutputVideo");
+        const targetSec = parseFloat(outSeekbar.value) / 10.0;
+        if (liveVid && Number.isFinite(targetSec)) {
+            liveVid.currentTime = targetSec;
+        }
+        return;
+    }
     const idx = parseInt(outSeekbar.value, 10);
     if (idx >= 0 && idx < bufferedSteps.length) {
         currentPlayIdx = idx;
