@@ -71,6 +71,22 @@ def draw_detection_boxes(frame_bgr: np.ndarray, boxes_data: List[Dict[str, Any]]
     return canvas
 
 
+def _extract_json_text(raw_text: str) -> str:
+    text = (raw_text or "").strip()
+    if text.startswith("```"):
+        lines = text.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip().startswith("```"):
+            lines = lines[:-1]
+        text = "\n".join(lines).strip()
+    start = text.find("{")
+    end = text.rfind("}")
+    if start != -1 and end != -1 and end > start:
+        return text[start : end + 1]
+    return text
+
+
 def _parse_label_set(env_name: str, defaults: set) -> set:
     raw = os.getenv(env_name, "").strip()
     if not raw:
@@ -241,7 +257,7 @@ class CloudVisionDetector:
             "If no people are visible, return an empty detections list."
         )
 
-        response = None
+        parsed = None
         last_err = None
         now = time.monotonic()
         ordered_models = [m for m in self.gemini_models if self._model_cooldown_until.get(m, 0.0) <= now]
@@ -262,6 +278,11 @@ class CloudVisionDetector:
                         temperature=0.0,
                     ),
                 )
+                candidate = response.parsed
+                if candidate is None:
+                    raw_json = _extract_json_text(response.text or "")
+                    candidate = _GeminiVisionResponse.model_validate_json(raw_json)
+                parsed = candidate
                 self.last_model_used = model_name
                 break
             except Exception as exc:
@@ -274,32 +295,33 @@ class CloudVisionDetector:
                 elif "503" in err_str or "UNAVAILABLE" in err_str:
                     cooldown = 30.0
                 else:
-                    cooldown = 45.0
+                    cooldown = 30.0
                 self._model_cooldown_until[model_name] = time.monotonic() + cooldown
                 logger.warning("Gemini vision model %s failed (cooldown %.0fs): %s", model_name, cooldown, exc)
-        if response is None:
-            raise last_err or RuntimeError("All Gemini vision models failed")
-
-        parsed = response.parsed
         if parsed is None:
-            try:
-                parsed = _GeminiVisionResponse.model_validate_json(response.text or "{}")
-            except Exception:
-                return []
+            raise last_err or RuntimeError("All Gemini vision models failed")
 
         boxes_data: List[Dict[str, Any]] = []
         for det in parsed.detections:
             if len(det.box_2d) != 4:
                 continue
-            conf = float(det.confidence)
+            conf = float(det.confidence) if det.confidence is not None else 0.85
+            if conf <= 0.0:
+                conf = 0.85
+            elif conf > 1.0:
+                conf = min(1.0, conf / 100.0)
             if conf < conf_thresh:
                 continue
-            role = "baby" if det.role.strip().lower() in ("baby", "child", "infant", "kid") else "adult"
+            role = "baby" if det.role.strip().lower() in ("baby", "child", "infant", "kid", "toddler") else "adult"
             ymin, xmin, ymax, xmax = det.box_2d
-            x1 = max(0, min(w - 1, int((xmin / 1000.0) * w)))
-            y1 = max(0, min(h - 1, int((ymin / 1000.0) * h)))
-            x2 = max(0, min(w - 1, int((xmax / 1000.0) * w)))
-            y2 = max(0, min(h - 1, int((ymax / 1000.0) * h)))
+            x1_raw = int((xmin / 1000.0) * w)
+            y1_raw = int((ymin / 1000.0) * h)
+            x2_raw = int((xmax / 1000.0) * w)
+            y2_raw = int((ymax / 1000.0) * h)
+            x1 = max(0, min(w - 1, min(x1_raw, x2_raw)))
+            y1 = max(0, min(h - 1, min(y1_raw, y2_raw)))
+            x2 = max(0, min(w - 1, max(x1_raw, x2_raw)))
+            y2 = max(0, min(h - 1, max(y1_raw, y2_raw)))
             if x2 <= x1 or y2 <= y1:
                 continue
             boxes_data.append({
@@ -318,18 +340,22 @@ class CloudVisionDetector:
     ) -> Tuple[np.ndarray, Dict[str, Any]]:
         boxes_data: List[Dict[str, Any]] = []
         provider_used = self.active_provider
+        vision_ok = False
 
         try:
             if provider_used == "roboflow":
                 boxes_data = self._detect_roboflow(frame_bgr, conf_thresh=conf_thresh, iou_thresh=iou_thresh)
+                vision_ok = True
             elif provider_used in ("gemini", "gemini_fallback"):
                 boxes_data = self._detect_gemini(frame_bgr, conf_thresh=conf_thresh)
+                vision_ok = True
         except Exception as exc:
             logger.warning("Vision inference failed (%s): %s", provider_used, exc)
             if provider_used == "roboflow" and self._gemini_client is not None:
                 try:
                     provider_used = "gemini_fallback"
                     boxes_data = self._detect_gemini(frame_bgr, conf_thresh=conf_thresh)
+                    vision_ok = True
                 except Exception as fb_exc:
                     logger.error("Gemini vision fallback also failed: %s", fb_exc)
 
@@ -345,4 +371,6 @@ class CloudVisionDetector:
             "is_alone": is_alone,
             "boxes": filtered,
             "provider": provider_used,
+            "model": self.last_model_used,
+            "vision_ok": vision_ok,
         }

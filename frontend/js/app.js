@@ -791,7 +791,7 @@ function resumePlayback() {
             let delayMs = 80;
             if (nextStep && typeof step.current_time_sec === "number" && typeof nextStep.current_time_sec === "number") {
                 const dtMs = Math.round((nextStep.current_time_sec - step.current_time_sec) * 1000);
-                if (dtMs > 0) delayMs = Math.min(500, Math.max(25, dtMs));
+                if (dtMs > 0) delayMs = Math.min(1500, Math.max(25, dtMs));
             }
             currentPlayIdx++;
             playbackInterval = setTimeout(scheduleNextFrame, delayMs);

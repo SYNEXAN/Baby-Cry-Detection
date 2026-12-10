@@ -27,7 +27,7 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from cloud_audio import CloudAudioAnalyzer, TARGET_SR, extract_audio_from_video
-from cloud_vision import CloudVisionDetector
+from cloud_vision import CloudVisionDetector, draw_detection_boxes
 
 BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env")
@@ -443,6 +443,8 @@ async def stream_analysis(request: Request, video_path: str = Query(...)):
             sampled_count = 0
             unattended_samples = 0
             last_audio_bucket = -1
+            last_valid_boxes = []
+            consecutive_vision_errors = 0
             vad, cry = audio_analyzer.analyze_audio_chunk(None, TARGET_SR)
 
             frame_idx = 0
@@ -495,11 +497,24 @@ async def stream_analysis(request: Request, video_path: str = Query(...)):
                 annotated_bgr, metrics = await loop.run_in_executor(
                     None, lambda f=frame_bgr: vision.detect_frame(f, conf_thresh=CONF_THRESH, iou_thresh=IOU_THRESH)
                 )
+                if metrics.get("vision_ok", True):
+                    last_valid_boxes = metrics.get("boxes", [])
+                    consecutive_vision_errors = 0
+                    cur_baby = metrics["baby_count"]
+                    cur_adult = metrics["adult_count"]
+                else:
+                    consecutive_vision_errors += 1
+                    if last_valid_boxes and consecutive_vision_errors <= 2:
+                        annotated_bgr = draw_detection_boxes(frame_bgr, last_valid_boxes)
+                        cur_baby = sum(1 for b in last_valid_boxes if b["role"] == "baby")
+                        cur_adult = sum(1 for b in last_valid_boxes if b["role"] == "adult")
+                    else:
+                        cur_baby = metrics["baby_count"]
+                        cur_adult = metrics["adult_count"]
+
                 if tracker.last_vad is not None and tracker.last_cry is not None:
                     vad, cry = tracker.last_vad, tracker.last_cry
 
-                cur_baby = metrics["baby_count"]
-                cur_adult = metrics["adult_count"]
                 max_baby = max(max_baby, cur_baby)
                 confirmed_alone, alone_dur = tracker.update(cur_baby, cur_adult, dt)
 
