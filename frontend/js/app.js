@@ -672,8 +672,50 @@ async function startCamera() {
     }
 }
 
+// Output Audio Synchronization Helpers
+function getOutputAudioEl() {
+    return document.getElementById("outputAudio");
+}
+
+function prepareOutputAudio(videoUrl) {
+    const audioEl = getOutputAudioEl();
+    if (!audioEl) return;
+    if (audioEl.src !== videoUrl) {
+        audioEl.src = videoUrl;
+        audioEl.load();
+    }
+    audioEl.currentTime = 0;
+}
+
+function syncOutputAudio(timeSec, shouldPlay) {
+    const audioEl = getOutputAudioEl();
+    if (!audioEl || !audioEl.src) return;
+    if (typeof timeSec === "number" && Number.isFinite(timeSec)) {
+        if (Math.abs((audioEl.currentTime || 0) - timeSec) > 0.45) {
+            try { audioEl.currentTime = Math.max(0, timeSec); } catch (_) {}
+        }
+    }
+    if (shouldPlay && !isPaused) {
+        if (audioEl.paused) {
+            audioEl.play().catch(() => {});
+        }
+    } else if (!audioEl.paused) {
+        audioEl.pause();
+    }
+}
+
+function stopOutputAudio(resetTime = false) {
+    const audioEl = getOutputAudioEl();
+    if (!audioEl) return;
+    if (!audioEl.paused) audioEl.pause();
+    if (resetTime) {
+        try { audioEl.currentTime = 0; } catch (_) {}
+    }
+}
+
 // 4. Reset Outputs
 function resetOutputs() {
+    stopOutputAudio(true);
     outputFrame.style.display = "none";
     outputFrame.src = "";
     const liveStage = document.getElementById("liveCameraStage");
@@ -802,6 +844,11 @@ function startAnalysis() {
     `;
 
     const streamUrl = `${API_BASE_URL}/api/analyze/stream?video_path=${encodeURIComponent(currentVideoPath)}`;
+    const mediaUrl = `${API_BASE_URL}/api/video?path=${encodeURIComponent(currentVideoPath)}`;
+    if (inputVideo && !inputVideo.paused) {
+        inputVideo.pause();
+    }
+    prepareOutputAudio(mediaUrl);
     eventSource = new EventSource(streamUrl);
 
     eventSource.onmessage = (event) => {
@@ -890,6 +937,7 @@ function resumePlayback() {
             const step = bufferedSteps[currentPlayIdx];
             renderStep(step);
             updateControlsUI(step, currentPlayIdx);
+            syncOutputAudio(step.current_time_sec, true);
 
             const nextStep = bufferedSteps[currentPlayIdx + 1];
             let delayMs = 80;
@@ -900,7 +948,8 @@ function resumePlayback() {
             currentPlayIdx++;
             playbackInterval = setTimeout(scheduleNextFrame, delayMs);
         } else {
-            // Reached current buffer end
+            // Reached current buffer end: pause audio so sound stays synced with frames
+            stopOutputAudio(false);
             if (!eventSource) {
                 pausePlayback();
             } else {
@@ -913,6 +962,7 @@ function resumePlayback() {
 
 function pausePlayback() {
     isPaused = true;
+    stopOutputAudio(false);
     if (playbackInterval) {
         clearInterval(playbackInterval);
         playbackInterval = null;
@@ -947,6 +997,7 @@ function renderStep(data) {
 
 // 7. Stop Analysis
 function stopAnalysis() {
+    stopOutputAudio(true);
     if (eventSource) {
         eventSource.close();
         eventSource = null;
@@ -1005,6 +1056,22 @@ inputVideo.addEventListener("loadedmetadata", () => {
     }
 });
 
+const outMuteBtn = document.getElementById("outMuteBtn");
+const iconVolOn = document.getElementById("iconVolOn");
+const iconVolOff = document.getElementById("iconVolOff");
+if (outMuteBtn) {
+    outMuteBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const audioEl = getOutputAudioEl();
+        if (!audioEl) return;
+        audioEl.muted = !audioEl.muted;
+        if (iconVolOn && iconVolOff) {
+            iconVolOn.style.display = audioEl.muted ? "none" : "block";
+            iconVolOff.style.display = audioEl.muted ? "block" : "none";
+        }
+    });
+}
+
 if (outFullscreenBtn) {
     outFullscreenBtn.addEventListener("click", (e) => {
         e.stopPropagation();
@@ -1035,6 +1102,7 @@ outSeekbar.addEventListener("change", () => {
         const step = bufferedSteps[idx];
         renderStep(step);
         updateControlsUI(step, idx);
+        syncOutputAudio(step.current_time_sec, !isPaused);
     }
 });
 
