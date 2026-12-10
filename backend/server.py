@@ -1,99 +1,265 @@
 """
-Backend Server: FastAPI REST & SSE Streaming Service
-Provides decoupled API endpoints for Infant Safety Monitoring:
-- Video upload & Range-supported streaming
-- Test video examples inventory
-- Server-Sent Events (SSE) real-time multi-modal streaming
-- Static file serving for Frontend
+Lightweight Cloud API Backend Server for BabeCry (No PyTorch / No GPU / No Kaggle)
+- Vision: Roboflow Hosted Serverless Inference API (with optional Gemini Vision fallback)
+- Audio: NumPy RMS VAD Gate + Google Gemini 2.5 Flash Audio Cry & Cause Classifier
+
+Usage:
+    cd backend
+    cp .env.example .env   # fill ROBOFLOW_API_KEY, ROBOFLOW_MODEL_ID, GEMINI_API_KEY
+    uvicorn server:app --host 0.0.0.0 --port 8000
 """
 
-import os
-import sys
-import json
-import base64
 import asyncio
+import base64
+import json
+import os
+import time
 from pathlib import Path
-from typing import Optional, AsyncGenerator
+from typing import AsyncGenerator, Optional
 
 import cv2
 import numpy as np
-from fastapi import FastAPI, UploadFile, File, Form, Query, HTTPException, Request
-from fastapi.responses import StreamingResponse, FileResponse, JSONResponse
-from fastapi.staticfiles import StaticFiles
+import uvicorn
+from dotenv import load_dotenv
+from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 
-# Ensure project root is in sys.path
-ROOT_DIR = Path(__file__).resolve().parent.parent
-if str(ROOT_DIR) not in sys.path:
-    sys.path.insert(0, str(ROOT_DIR))
-os.chdir(str(ROOT_DIR))
+from cloud_audio import CloudAudioAnalyzer, TARGET_SR, extract_audio_from_video
+from cloud_vision import CloudVisionDetector
 
-from engine.unified_detector import UnifiedMultimodalDetector
+BASE_DIR = Path(__file__).resolve().parent
+load_dotenv(BASE_DIR / ".env")
+load_dotenv(BASE_DIR.parent / ".env")
 
-# Create upload directory
-TEMP_UPLOADS = ROOT_DIR / "temp_uploads"
+
+def _resolve_video_test_dir() -> Path:
+    env_dir = os.getenv("VIDEO_TEST_DIR", "").strip()
+    if env_dir and Path(env_dir).exists():
+        return Path(env_dir).resolve()
+    candidates = [
+        BASE_DIR / "VIDEO_TEST",
+        BASE_DIR.parent / "frontend" / "VIDEO_TEST",
+        BASE_DIR.parent / "Baby-Cry-Detection" / "VIDEO_TEST",
+    ]
+    for path in candidates:
+        if path.exists():
+            return path.resolve()
+    fallback = BASE_DIR / "VIDEO_TEST"
+    fallback.mkdir(parents=True, exist_ok=True)
+    return fallback
+
+
+VIDEO_TEST_DIR = _resolve_video_test_dir()
+TEMP_UPLOADS = Path(os.getenv("UPLOAD_DIR", str(BASE_DIR / "temp_uploads"))).resolve()
 TEMP_UPLOADS.mkdir(parents=True, exist_ok=True)
 
+# Configurable inference parameters
+CONF_THRESH = float(os.getenv("CONF_THRESH", "0.55"))
+IOU_THRESH = float(os.getenv("IOU_THRESH", "0.45"))
+MAX_FRAME_WIDTH = int(os.getenv("MAX_FRAME_WIDTH", "416"))
+CLOUD_VIDEO_FPS = float(os.getenv("CLOUD_VIDEO_FPS", "2.0"))
+AUDIO_WINDOW_SEC = float(os.getenv("AUDIO_WINDOW_SEC", "2.5"))
+AUDIO_COOLDOWN_SEC = float(os.getenv("AUDIO_COOLDOWN_SEC", "2.5"))
+ADULT_CONFIRM_FRAMES = int(os.getenv("ADULT_CONFIRM_FRAMES", "3"))
+ALONE_GRACE_FRAMES = int(os.getenv("ALONE_GRACE_FRAMES", "3"))
+
 app = FastAPI(
-    title="He Thong Giam Sat An Toan Tre Em API",
-    description="Decoupled Multi-Modal Infant Safety & Cry Analysis API",
-    version="1.0.0"
+    title="BabeCry Cloud API Backend",
+    description="Lightweight Cloud-API Multi-Modal Infant Safety & Cry Analysis API (Roboflow + Gemini)",
+    version="2.0.0",
 )
 
-# Enable CORS for future remote API server deployment
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
-    allow_credentials=True,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-# Global model instance
-DETECTOR: Optional[UnifiedMultimodalDetector] = None
+VISION_CLIENT: Optional[CloudVisionDetector] = None
+AUDIO_CLIENT: Optional[CloudAudioAnalyzer] = None
+CAMERA_TRACKERS: dict = {}
 
-def get_detector() -> UnifiedMultimodalDetector:
-    global DETECTOR
-    if DETECTOR is None:
-        print("[BACKEND] Initializing UnifiedMultimodalDetector...")
-        DETECTOR = UnifiedMultimodalDetector(
-            vision_model_path="kaggle_results/v4_clean_balanced/best.pt",
-            audio_weights_path="models/best_eletriby_4class_audio_classifier.pt"
+
+def get_vision_client() -> CloudVisionDetector:
+    global VISION_CLIENT
+    if VISION_CLIENT is None:
+        VISION_CLIENT = CloudVisionDetector()
+    return VISION_CLIENT
+
+
+def get_audio_client() -> CloudAudioAnalyzer:
+    global AUDIO_CLIENT
+    if AUDIO_CLIENT is None:
+        AUDIO_CLIENT = CloudAudioAnalyzer()
+    return AUDIO_CLIENT
+
+
+class AloneStateTracker:
+    """Smooths adult/alone status across consecutive sampled frames."""
+
+    def __init__(self, confirm_frames: int = ADULT_CONFIRM_FRAMES, grace_frames: int = ALONE_GRACE_FRAMES):
+        self.confirm_frames = confirm_frames
+        self.grace_frames = grace_frames
+        self.adult_present_streak = 0
+        self.adult_absent_streak = 0
+        self.has_confirmed_adult = False
+        self.alone_duration_sec = 0.0
+        self.last_vad = None
+        self.last_cry = None
+        self.audio_in_flight = False
+        self.last_audio_started_at = 0.0
+
+    def update(self, baby_count: int, adult_count: int, dt: float) -> tuple[bool, float]:
+        if adult_count > 0:
+            self.adult_present_streak += 1
+            self.adult_absent_streak = 0
+            if self.adult_present_streak >= self.confirm_frames:
+                self.has_confirmed_adult = True
+            self.alone_duration_sec = 0.0
+            return False, 0.0
+
+        self.adult_present_streak = 0
+        if baby_count > 0:
+            self.adult_absent_streak += 1
+            self.alone_duration_sec += dt
+            if self.adult_absent_streak > self.grace_frames:
+                self.has_confirmed_adult = False
+                return True, self.alone_duration_sec
+            return False, 0.0
+
+        self.adult_absent_streak = 0
+        self.alone_duration_sec = 0.0
+        return False, 0.0
+
+
+def _resolve_media_path(rel_path: str) -> Path:
+    """Safely resolve VIDEO_TEST/... or temp_uploads/... paths."""
+    normalized = rel_path.replace("\\", "/").lstrip("/")
+    if normalized.startswith("temp_uploads/"):
+        target = (TEMP_UPLOADS / normalized[len("temp_uploads/"):]).resolve()
+        allowed_root = TEMP_UPLOADS
+    elif normalized.startswith("VIDEO_TEST/"):
+        target = (VIDEO_TEST_DIR / normalized[len("VIDEO_TEST/"):]).resolve()
+        allowed_root = VIDEO_TEST_DIR
+    else:
+        raise HTTPException(status_code=403, detail="Duong dan tap tin khong hop le.")
+
+    if not str(target).startswith(str(allowed_root)):
+        raise HTTPException(status_code=403, detail="Khong co quyen truy cap tap tin ngoai thu muc.")
+    if not target.exists():
+        raise HTTPException(status_code=404, detail="Tap tin video khong ton tai.")
+    return target
+
+
+def _build_fusion_status(
+    confirmed_alone: bool,
+    alone_dur: float,
+    cur_baby: int,
+    has_confirmed_adult: bool,
+    is_crying: bool,
+    cause_str: str,
+    max_baby: int = 0,
+) -> dict:
+    if confirmed_alone and is_crying:
+        return {
+            "badge": "CRITICAL",
+            "color": "#DC2626",
+            "title": "NGUY HIỂM: TRẺ Ở MỘT MÌNH VÀ ĐANG KHÓC",
+            "description": f"Trẻ đang ở một mình ({alone_dur:.1f}s) và khóc do: {cause_str}.",
+        }
+    if confirmed_alone and not is_crying:
+        return {
+            "badge": "WARNING",
+            "color": "#D97706",
+            "title": "CẢNH BÁO: TRẺ Ở MỘT MÌNH (CHƯA KHÓC)",
+            "description": f"Trẻ đang ở một mình ({alone_dur:.1f}s) không có người lớn bên cạnh.",
+        }
+    if is_crying and cur_baby > 0:
+        return {
+            "badge": "ATTENTION",
+            "color": "#2563EB",
+            "title": "CHÚ Ý: TRẺ ĐANG KHÓC (CÓ NGƯỜI LỚN TRÔNG COI)",
+            "description": f"Có người lớn bên cạnh, trẻ đang khóc do: {cause_str}.",
+        }
+    if cur_baby > 0 or max_baby > 0 or has_confirmed_adult:
+        return {
+            "badge": "SAFE",
+            "color": "#059669",
+            "title": "AN TOÀN: CÓ NGƯỜI LỚN CHĂM SÓC",
+            "description": "Trạng thái bình thường: Có người lớn trông nom.",
+        }
+    return {
+        "badge": "EMPTY",
+        "color": "#64748B",
+        "title": "PHÒNG TRỐNG: KHÔNG PHÁT HIỆN TRẺ",
+        "description": "Không phát hiện trẻ nhỏ trong khung hình hiện tại.",
+    }
+
+
+def _format_audio_texts(vad: dict, cry: dict, is_camera: bool = False) -> tuple[str, str]:
+    if vad.get("is_cry"):
+        return (
+            "Phát hiện âm thanh tiếng khóc",
+            f"{cry['vietnamese_cause']} ({cry['confidence'] * 100:.1f}%)",
         )
-        print("[BACKEND] UnifiedMultimodalDetector ready.")
-    return DETECTOR
+    status = vad.get("status")
+    if status == "AMBIENT_NOISE":
+        return (
+            "Tiếng ồn môi trường / Tiếng quạt (Không phải tiếng khóc)",
+            vad.get("label", "Yên tĩnh / Bình thường"),
+        )
+    if status == "SILENCE":
+        return (
+            "Yên tĩnh / Không có tiếng khóc",
+            vad.get("label", "Yên tĩnh / Bình thường"),
+        )
+    return (
+        "Không có luồng âm thanh từ micro" if is_camera else "Video không có luồng âm thanh",
+        vad.get("label", "Không có dữ liệu âm thanh"),
+    )
+
+
+@app.get("/")
+@app.get("/health")
+async def health_check():
+    vision = get_vision_client()
+    audio = get_audio_client()
+    return JSONResponse(content={
+        "status": "ok",
+        "service": "BabeCry Cloud API Backend",
+        "vision_provider": vision.active_provider,
+        "roboflow_configured": vision.roboflow_ready,
+        "gemini_configured": audio.is_configured,
+        "video_test_dir": str(VIDEO_TEST_DIR),
+    })
 
 
 @app.get("/api/examples")
 async def get_test_examples():
-    """
-    Returns inventory of available sample videos in VIDEO_TEST/ with thumbnails.
-    """
-    video_dir = ROOT_DIR / "VIDEO_TEST"
     candidate_files = [
         "294613747-rivne-ukraine-june-12-2024-chi.mp4",
         "280167556-female-teacher-checking-kids-d.mp4",
         "050870650-preschool-children-are-early-c.mp4",
-        "sd_watermarked_preview.mp4"
+        "sd_watermarked_preview.mp4",
+        "fromYout10s.mp4",
     ]
     examples = []
-    for f in candidate_files:
-        full_p = video_dir / f
-        if full_p.exists():
-            thumb_name = os.path.splitext(f)[0] + ".jpg"
+    for filename in candidate_files:
+        if (VIDEO_TEST_DIR / filename).exists():
+            thumb_name = os.path.splitext(filename)[0] + ".jpg"
             examples.append({
-                "filename": f,
-                "path": f"VIDEO_TEST/{f}",
-                "thumbnail_url": f"thumbnails/{thumb_name}"
+                "filename": filename,
+                "path": f"VIDEO_TEST/{filename}",
+                "thumbnail_url": f"thumbnails/{thumb_name}",
             })
     return JSONResponse(content={"examples": examples})
 
 
 @app.post("/api/upload")
 async def upload_video(file: UploadFile = File(...)):
-    """
-    Handles video upload and saves to local temporary storage.
-    """
     if not file.filename:
         raise HTTPException(status_code=400, detail="Ten tap tin khong hop le.")
 
@@ -108,137 +274,260 @@ async def upload_video(file: UploadFile = File(...)):
         "status": "success",
         "filename": safe_name,
         "path": f"temp_uploads/{safe_name}",
-        "size_mb": round(len(contents) / (1024 * 1024), 2)
+        "size_mb": round(len(contents) / (1024 * 1024), 2),
     })
 
 
 @app.get("/api/video")
 async def serve_video(path: str = Query(...)):
-    """
-    Streams video with standard HTTP Range support for smooth HTML5 video playback.
-    """
-    clean_path = (ROOT_DIR / path).resolve()
-    # Security check: must reside inside project directory
-    if not str(clean_path).startswith(str(ROOT_DIR.resolve())):
-        raise HTTPException(status_code=403, detail="Khong co quyen truy cap tap tin ngoai thu muc.")
-
-    if not clean_path.exists():
-        raise HTTPException(status_code=404, detail="Tap tin video khong ton tai.")
-
+    clean_path = _resolve_media_path(path)
     return FileResponse(clean_path, media_type="video/mp4")
+
+
+@app.post("/api/analyze/frame")
+async def analyze_live_frame(
+    frame: UploadFile = File(...),
+    audio_b64: Optional[str] = Form(None),
+    session_id: str = Form("default"),
+    dt_sec: float = Form(0.5),
+):
+    """Real-time single-frame + rolling-audio analysis using Roboflow + Gemini APIs."""
+    img_bytes = await frame.read()
+    np_arr = np.frombuffer(img_bytes, dtype=np.uint8)
+    img_bgr = cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
+    if img_bgr is None:
+        raise HTTPException(status_code=400, detail="Khong doc duoc khung hinh anh.")
+
+    h, w = img_bgr.shape[:2]
+    if w > MAX_FRAME_WIDTH:
+        scale = MAX_FRAME_WIDTH / float(w)
+        img_bgr = cv2.resize(img_bgr, (MAX_FRAME_WIDTH, int(h * scale)), interpolation=cv2.INTER_AREA)
+
+    tracker = CAMERA_TRACKERS.setdefault(session_id, AloneStateTracker())
+    if len(CAMERA_TRACKERS) > 20:
+        oldest_key = next(iter(CAMERA_TRACKERS))
+        if oldest_key != session_id:
+            CAMERA_TRACKERS.pop(oldest_key, None)
+
+    vision = get_vision_client()
+    audio_analyzer = get_audio_client()
+    loop = asyncio.get_running_loop()
+
+    audio_np = None
+    if audio_b64:
+        try:
+            raw_pcm = base64.b64decode(audio_b64)
+            if len(raw_pcm) >= 4:
+                audio_np = np.frombuffer(raw_pcm, dtype=np.float32).copy()
+        except Exception:
+            audio_np = None
+
+    # Trigger Gemini Audio in the background (NON-BLOCKING) so Vision stays fast/realtime!
+    now = time.monotonic()
+    if (
+        audio_np is not None
+        and not tracker.audio_in_flight
+        and (now - tracker.last_audio_started_at) >= AUDIO_COOLDOWN_SEC
+    ):
+        tracker.audio_in_flight = True
+        tracker.last_audio_started_at = now
+
+        async def _bg_audio(chunk: np.ndarray):
+            try:
+                vad_res, cry_res = await loop.run_in_executor(
+                    None, lambda: audio_analyzer.analyze_audio_chunk(chunk, TARGET_SR)
+                )
+                tracker.last_vad, tracker.last_cry = vad_res, cry_res
+            finally:
+                tracker.audio_in_flight = False
+
+        asyncio.create_task(_bg_audio(audio_np))
+
+    annotated_bgr, metrics = await loop.run_in_executor(
+        None, lambda: vision.detect_frame(img_bgr, conf_thresh=CONF_THRESH, iou_thresh=IOU_THRESH)
+    )
+
+    if tracker.last_vad is not None and tracker.last_cry is not None:
+        vad, cry = tracker.last_vad, tracker.last_cry
+    else:
+        vad, cry = audio_analyzer.analyze_audio_chunk(None, TARGET_SR)
+
+    ok, buffer = cv2.imencode(".jpg", annotated_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
+    if not ok:
+        raise HTTPException(status_code=500, detail="Loi ma hoa khung hinh.")
+
+    frame_b64 = base64.b64encode(buffer.tobytes()).decode("utf-8")
+    cur_baby = metrics["baby_count"]
+    cur_adult = metrics["adult_count"]
+    confirmed_alone, alone_dur = tracker.update(cur_baby, cur_adult, dt_sec)
+
+    fusion = _build_fusion_status(
+        confirmed_alone=confirmed_alone,
+        alone_dur=alone_dur,
+        cur_baby=cur_baby,
+        has_confirmed_adult=tracker.has_confirmed_adult,
+        is_crying=vad["is_cry"],
+        cause_str=cry["vietnamese_cause"],
+    )
+    audio_text, cause_text = _format_audio_texts(vad, cry, is_camera=True)
+
+    vision_text = (
+        f"Trực tiếp (Camera) | Trẻ em: {cur_baby} | Người lớn: {cur_adult} | "
+        f"Một mình: {alone_dur:.1f}s"
+    )
+
+    return JSONResponse(content={
+        "frame_b64": frame_b64,
+        "is_alone": confirmed_alone,
+        "badge": fusion["badge"],
+        "color": fusion["color"],
+        "title": f"[{fusion['badge']}] {fusion['title']}",
+        "description": fusion["description"],
+        "vision_text": vision_text,
+        "audio_text": audio_text,
+        "cause_text": cause_text,
+        "vision_provider": metrics.get("provider", "unknown"),
+    })
 
 
 @app.get("/api/analyze/stream")
 async def stream_analysis(request: Request, video_path: str = Query(...)):
-    """
-    Server-Sent Events (SSE) endpoint:
-    Streams real-time vision frames (base64 JPEG) and dynamic sliding-window audio metrics.
-    """
-    clean_path = (ROOT_DIR / video_path).resolve()
-    if not clean_path.exists():
-        raise HTTPException(status_code=404, detail="Video khong ton tai.")
-
-    detector = get_detector()
+    """SSE endpoint streaming annotated frames and Cloud API fusion metrics for a video."""
+    clean_path = _resolve_media_path(video_path)
+    vision = get_vision_client()
+    audio_analyzer = get_audio_client()
 
     async def sse_generator() -> AsyncGenerator[str, None]:
-        loop = asyncio.get_event_loop()
-        
-        # Generator wrapper to yield in non-blocking fashion
-        def generate_steps():
-            return detector.stream_video(
-                str(clean_path),
-                conf_thresh=0.35,
-                iou_thresh=0.45,
-                imgsz=960,
-                frame_skip=4
-            )
+        loop = asyncio.get_running_loop()
 
-        iterator = iter(generate_steps())
+        cap = cv2.VideoCapture(str(clean_path))
+        if not cap.isOpened():
+            yield f"data: {json.dumps({'event': 'done'})}\n\n"
+            return
 
-        while True:
-            # Check client disconnect
-            if await request.is_disconnected():
-                print("[BACKEND] Client disconnected, terminating stream.")
-                break
+        try:
+            fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
+            total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+            frame_step = max(1, int(round(fps / max(0.2, CLOUD_VIDEO_FPS))))
 
-            # Run step in executor to avoid blocking event loop
-            try:
-                step = await loop.run_in_executor(None, next, iterator, None)
-            except Exception as e:
-                print(f"[BACKEND] Error in stream step: {e}")
-                break
+            # Extract full audio once via ffmpeg (very fast, pure CPU)
+            full_audio = await loop.run_in_executor(None, lambda: extract_audio_from_video(str(clean_path), TARGET_SR))
 
-            if step is None:
-                # Video processing finished
-                done_payload = json.dumps({"event": "done"})
-                yield f"data: {done_payload}\n\n"
-                break
+            tracker = AloneStateTracker()
+            prev_time_sec = 0.0
+            max_baby = 0
+            sampled_count = 0
+            unattended_samples = 0
+            last_audio_bucket = -1
+            vad, cry = audio_analyzer.analyze_audio_chunk(None, TARGET_SR)
 
-            # Encode frame to JPEG Base64
-            frame_bgr = cv2.cvtColor(step["frame_rgb"], cv2.COLOR_RGB2BGR)
-            success, buffer = cv2.imencode(".jpg", frame_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
-            if not success:
-                continue
+            frame_idx = 0
+            while True:
+                if await request.is_disconnected():
+                    break
 
-            frame_b64 = base64.b64encode(buffer).decode("utf-8")
+                ret, frame_bgr = cap.read()
+                if not ret:
+                    yield f"data: {json.dumps({'event': 'done'})}\n\n"
+                    break
 
-            # Extract metrics
-            fusion = step["fusion"]
-            vad = step["vad_result"]
-            cry = step["cry_classification"]
+                frame_idx += 1
+                if (frame_idx - 1) % frame_step != 0:
+                    continue
 
-            pct_done = min(100, int((step["frame_idx"] / max(1, step["total_frames"])) * 100))
-            badge_title = f"[{fusion['badge']}] {fusion['title']} ({pct_done}%)"
-            badge_desc = fusion["description"]
+                h, w = frame_bgr.shape[:2]
+                if w > MAX_FRAME_WIDTH:
+                    scale = MAX_FRAME_WIDTH / float(w)
+                    frame_bgr = cv2.resize(frame_bgr, (MAX_FRAME_WIDTH, int(h * scale)), interpolation=cv2.INTER_AREA)
 
-            # Metric 1: Vision Monitoring (Live)
-            vision_text = (
-                f"Frame {step['frame_idx']}/{step['total_frames']} | "
-                f"Tre: {step['baby_count']} | Nguoi lon: {step['adult_count']} | "
-                f"Mot minh: {step['alone_duration_sec']:.1f}s ({step['unattended_pct']:.0f}%)"
-            )
+                cur_t = frame_idx / fps
+                dt = max(0.0, cur_t - prev_time_sec)
+                prev_time_sec = cur_t
 
-            # Metric 2: Audio Cry Detection (Dynamic)
-            if vad["is_cry"]:
-                audio_text = "Phat hien am thanh tieng khoc"
-            elif vad.get("status") == "AMBIENT_NOISE":
-                audio_text = "Tieng on moi truong / Tieng quat (Khong phai tieng khoc)"
-            elif vad.get("status") == "SILENCE":
-                audio_text = "Yen tinh / Khong co tieng khoc"
-            else:
-                audio_text = "Video khong co luong am thanh"
+                # Trigger Gemini Audio in background (NON-BLOCKING) so video stream never stalls!
+                audio_bucket = int(cur_t // AUDIO_WINDOW_SEC)
+                if (
+                    full_audio is not None
+                    and audio_bucket != last_audio_bucket
+                    and not tracker.audio_in_flight
+                ):
+                    last_audio_bucket = audio_bucket
+                    end_sample = int(min(full_audio.size, max(TARGET_SR * AUDIO_WINDOW_SEC, cur_t * TARGET_SR)))
+                    start_sample = int(max(0, end_sample - TARGET_SR * AUDIO_WINDOW_SEC))
+                    audio_chunk = full_audio[start_sample:end_sample]
+                    tracker.audio_in_flight = True
 
-            # Metric 3: Cry Cause Diagnosis (Dynamic)
-            if vad["is_cry"]:
-                cause_text = f"{cry['vietnamese_cause']} ({cry['confidence']*100:.1f}%)"
-            else:
-                cause_text = vad.get("label", "Yen tinh")
+                    async def _bg_stream_audio(chunk: np.ndarray):
+                        try:
+                            vad_res, cry_res = await loop.run_in_executor(
+                                None, lambda: audio_analyzer.analyze_audio_chunk(chunk, TARGET_SR)
+                            )
+                            tracker.last_vad, tracker.last_cry = vad_res, cry_res
+                        finally:
+                            tracker.audio_in_flight = False
 
-            payload = {
-                "event": "step",
-                "frame_b64": frame_b64,
-                "frame_idx": step["frame_idx"],
-                "total_frames": step["total_frames"],
-                "pct_done": pct_done,
-                "current_time_sec": round(step.get("current_time_sec", 0.0), 2),
-                "badge": fusion["badge"],
-                "color": fusion["color"],
-                "title": badge_title,
-                "description": badge_desc,
-                "vision_text": vision_text,
-                "audio_text": audio_text,
-                "cause_text": cause_text,
-                "probabilities": cry.get("probabilities", {
-                    "Burping (O hoi)": 0.0,
-                    "Needs (Nhu cau)": 0.0,
-                    "Physical Pain (Dau bung)": 0.0,
-                    "Scared (Hoang so)": 0.0
-                })
-            }
+                    asyncio.create_task(_bg_stream_audio(audio_chunk))
 
-            yield f"data: {json.dumps(payload)}\n\n"
-            # Small yield pause to let client render smoothly
-            await asyncio.sleep(0.01)
+                annotated_bgr, metrics = await loop.run_in_executor(
+                    None, lambda f=frame_bgr: vision.detect_frame(f, conf_thresh=CONF_THRESH, iou_thresh=IOU_THRESH)
+                )
+                if tracker.last_vad is not None and tracker.last_cry is not None:
+                    vad, cry = tracker.last_vad, tracker.last_cry
+
+                cur_baby = metrics["baby_count"]
+                cur_adult = metrics["adult_count"]
+                max_baby = max(max_baby, cur_baby)
+                confirmed_alone, alone_dur = tracker.update(cur_baby, cur_adult, dt)
+
+                sampled_count += 1
+                if confirmed_alone:
+                    unattended_samples += 1
+                unattended_pct = (unattended_samples / max(1, sampled_count)) * 100.0
+
+                ok, buffer = cv2.imencode(".jpg", annotated_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 82])
+                if not ok:
+                    continue
+
+                frame_b64 = base64.b64encode(buffer.tobytes()).decode("utf-8")
+                fusion = _build_fusion_status(
+                    confirmed_alone=confirmed_alone,
+                    alone_dur=alone_dur,
+                    cur_baby=cur_baby,
+                    has_confirmed_adult=tracker.has_confirmed_adult,
+                    is_crying=vad["is_cry"],
+                    cause_str=cry["vietnamese_cause"],
+                    max_baby=max_baby,
+                )
+
+                pct_done = min(100, int((frame_idx / max(1, total_frames)) * 100)) if total_frames > 0 else 0
+                badge_title = f"[{fusion['badge']}] {fusion['title']} ({pct_done}%)"
+                vision_text = (
+                    f"Khung hình {frame_idx}/{total_frames} | "
+                    f"Trẻ em: {cur_baby} | Người lớn: {cur_adult} | "
+                    f"Một mình: {alone_dur:.1f}s ({unattended_pct:.0f}%)"
+                )
+                audio_text, cause_text = _format_audio_texts(vad, cry, is_camera=False)
+
+                payload = {
+                    "event": "step",
+                    "frame_b64": frame_b64,
+                    "frame_idx": frame_idx,
+                    "total_frames": total_frames,
+                    "pct_done": pct_done,
+                    "current_time_sec": round(cur_t, 2),
+                    "badge": fusion["badge"],
+                    "color": fusion["color"],
+                    "title": badge_title,
+                    "description": fusion["description"],
+                    "vision_text": vision_text,
+                    "audio_text": audio_text,
+                    "cause_text": cause_text,
+                    "probabilities": cry.get("probabilities", {}),
+                }
+                yield f"data: {json.dumps(payload)}\n\n"
+                await asyncio.sleep(0.01)
+        finally:
+            cap.release()
 
     return StreamingResponse(
         sse_generator(),
@@ -246,12 +535,13 @@ async def stream_analysis(request: Request, video_path: str = Query(...)):
         headers={
             "Cache-Control": "no-cache",
             "Connection": "keep-alive",
-            "X-Accel-Buffering": "no"
-        }
+            "X-Accel-Buffering": "no",
+        },
     )
 
 
-# Mount Frontend static files
-FRONTEND_DIR = ROOT_DIR / "frontend"
-FRONTEND_DIR.mkdir(parents=True, exist_ok=True)
-app.mount("/", StaticFiles(directory=str(FRONTEND_DIR), html=True), name="frontend")
+if __name__ == "__main__":
+    host = os.getenv("HOST", "0.0.0.0")
+    port = int(os.getenv("PORT", "8000"))
+    print(f"[BACKEND] Starting BabeCry Cloud API Server on http://{host}:{port}")
+    uvicorn.run(app, host=host, port=port, log_level="info")

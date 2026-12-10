@@ -1,123 +1,63 @@
-# Baby-Cry-Detection
+# Kiến Trúc Hệ Thống BabeCry (Cloud API Edition)
 
-Multi-Modal Infant Safety Monitoring and Real-Time Cry Reason Classification System.
-
-This project integrates deep computer vision and procedural acoustic signal processing to monitor infant unattended risk in real time, discriminate infant cries from ambient environment noise, and diagnose 4 primary causes of infant distress.
+Hệ thống **Giám Sát An Toàn Trẻ Em (BabeCry)** đã được chuyển hoàn toàn sang kiến trúc **Cloud API nhẹ (không cần PyTorch, GPU hay Kaggle Notebook)**.
 
 ---
 
-## 1. System Architecture
-
-The platform is designed with a decoupled architecture for maximum responsiveness and seamless remote cloud deployment:
-
-- **Frontend (HTML5 / CSS3 / Vanilla JavaScript):**
-  - Pure, lightweight web interface without third-party framework overhead.
-  - Side-by-side horizontal multi-modal layout (50%-50% responsive grid).
-  - Real-time frame rendering with annotated bounding boxes and HUD diagnostics.
-  - Visual video gallery showcasing first-frame thumbnails for instant test playback.
-  - Sits in `frontend/` directory, configurable for remote cloud API servers via `API_BASE_URL`.
-
-- **Backend (FastAPI + Uvicorn):**
-  - RESTful endpoints for video file uploads and sample video inventory.
-  - HTTP Range Request streaming (`/api/video`) supporting smooth HTML5 video scrubbing.
-  - Server-Sent Events (SSE) streaming (`/api/analyze/stream`) pushing annotated frames and live multi-modal fusion metrics.
-
-- **Core AI Engine (`engine/`):**
-  - **Vision Model (YOLO11-m V4):** Trained on balanced person/infant clinical data. Accurately detects `TRE EM` (infant) and `NGUOI LON` (adults) with bounding boxes and unattended timer logic.
-  - **Acoustic Cry-VAD Gate (Stage 1 DSP):** Evaluates RMS energy, spectral flatness, and 800-3500 Hz infant vocal resonance to filter out air conditioners, fan rumble, and silence.
-  - **Acoustic Reason Classifier (Stage 2 ResNet18):** 4-class classifier identifying `Burping (O hoi)`, `Needs (Nhu cau)`, `Physical Pain (Dau bung)`, and `Scared (Hoang so)`.
-  - **Continuous Sliding Window Monitoring:** Real-time audio window (2.5s) evaluated continuously along the video timeline, ensuring cry events occurring anywhere in the video are immediately detected.
-
----
-
-## 2. Directory Structure
+## 1. Tổng Quan Kiến Trúc
 
 ```text
-Baby-Cry-Detection/
-├── backend/
-│   └── server.py             # FastAPI REST & SSE Streaming service
-├── frontend/
-│   ├── index.html            # Semantic HTML5 UI
-│   ├── css/
-│   │   └── style.css         # Slate design system
-│   ├── js/
-│   │   └── app.js            # SSE client, drag-and-drop upload, DOM manager
-│   └── thumbnails/           # First-frame visual thumbnails for sample videos
-├── engine/
-│   └── unified_detector.py   # Multi-modal detection, VAD, and risk fusion
-├── models/
-│   └── best_eletriby_4class_audio_classifier.pt # Production ResNet18 audio weights
-├── kaggle_results/
-│   └── v4_clean_balanced/
-│       └── best.pt           # Production YOLO11-m vision weights
-├── VIDEO_TEST/               # Verified candidate evaluation videos
-├── scripts/                  # CPU benchmarks, training, and analysis scripts
-├── requirements.txt          # Python dependencies
-├── run_app.py                # Main application runner
-└── README.md
+[Browser / Vercel Frontend]  <--- HTTPS cố định --->  [FastAPI Backend (Render / Railway)]
+     (frontend/)                                            (backend/server.py)
+                                                              |             |
+                                        Vision (Ảnh) ---------+             +--------- Audio (Tiếng khóc)
+                                              v                                              v
+                                  [Google Gemini Vision API]                     [Google Gemini Audio API]
+                                 (Nhận diện Trẻ em / Người lớn)                (Phát hiện khóc & 4 nguyên nhân)
 ```
+
+### A. Frontend (Vercel)
+- **Thư mục:** `/home/luan/Code/BabeCry/frontend/`
+- **Cấu hình URL Backend:** `DEFAULT_API_BASE_URL` trong `frontend/js/app.js` (có thể override nhanh bằng `?api=https://...`).
+
+### B. Backend (FastAPI nhẹ — Deploy Render / Railway / Docker)
+- **Thư mục:** `/home/luan/Code/BabeCry/backend/`
+- **Thành phần chính:**
+  - `server.py`: FastAPI server xử lý upload, stream SSE (`/api/analyze/stream`) và camera realtime (`/api/analyze/frame`), chạy song song Vision & Audio bằng `asyncio.gather`.
+  - `cloud_vision.py`: Dùng **Google Gemini Vision API** (`gemini-3.5-flash-lite` mặc định, tự động resize cạnh dài `640px` cho tốc độ nhanh) để nhận diện `NGUOI LON` và `TRE EM` với bounding box chuẩn; vẫn giữ tùy chọn `VISION_PROVIDER=roboflow` nếu cần.
+  - `cloud_audio.py`: Bộ lọc im lặng RMS VAD thuần NumPy (tiết kiệm quota) + **Google Gemini 2.5 Flash API** (`GEMINI_API_KEY`) phân loại tiếng khóc và 4 nhóm nguyên nhân (`burping`, `needs`, `physical_pain`, `scared`).
+  - `Dockerfile` & `../render.yaml`: Đóng gói sẵn Python 3.11-slim + `ffmpeg` để deploy lên Render hoặc Railway.
 
 ---
 
-## 3. Installation & Getting Started
+## 2. Các API Endpoints Chính
 
-### Prerequisites
-- Python 3.10+ (tested on Python 3.10, 3.11, 3.12, 3.13)
-- FFmpeg installed and accessible in the system PATH
+| Method & Path | Mục đích | Đầu vào | Đầu ra |
+| :--- | :--- | :--- | :--- |
+| `GET /` & `GET /health` | Kiểm tra trạng thái backend & API keys | - | `{ status, vision_provider, roboflow_configured, gemini_configured }` |
+| `GET /api/examples` | Liệt kê video mẫu trong `VIDEO_TEST/` | - | `{ examples: [...] }` |
+| `POST /api/upload` | Tải video lên `temp_uploads/` | `file` (multipart) | `{ status, filename, path, size_mb }` |
+| `GET /api/video?path=...` | Stream file video gốc | `path` (query) | Video stream (`video/mp4`) |
+| `GET /api/analyze/stream` | Phân tích video qua SSE (mặc định `1.5` FPS + audio mỗi `2.5s`) | `video_path` (query) | SSE events (`step`, `done`) |
+| `POST /api/analyze/frame` | Phân tích 1 khung hình + audio cho Camera Realtime | `frame`, `audio_b64`, `session_id`, `dt_sec` | JSON kết quả frame + trạng thái |
 
-### Installation
+---
+
+## 3. Hướng Dẫn Chạy Local & Deploy
+
+### Chạy Local
 ```bash
-# Clone the repository
-git clone https://github.com/SYNEXAN/Baby-Cry-Detection.git
-cd Baby-Cry-Detection
-
-# Create virtual environment (optional but recommended)
-python -m venv venv
-# Windows:
-venv\Scripts\activate
-# Linux/macOS:
-source venv/bin/activate
-
-# Install dependencies
+cd /home/luan/Code/BabeCry/backend
+python3 -m venv .venv
+source .venv/bin/activate
 pip install -r requirements.txt
+cp .env.example .env
+# Điền ROBOFLOW_API_KEY, ROBOFLOW_MODEL_ID và GEMINI_API_KEY vào .env
+uvicorn server:app --host 0.0.0.0 --port 8000 --reload
 ```
 
-### Running the Application
-Launch the decoupled web server:
-```bash
-python run_app.py
-```
-Open your browser and navigate to:
-```text
-http://127.0.0.1:8000
-```
-
----
-
-## 4. Hardware Requirements & Performance
-
-The pipeline operates fully on CPU runtime without mandatory GPU requirements:
-
-| Component | Resolution / Setting | CPU Latency (Intel Core i5) | Inference Throughput |
-| :--- | :---: | :---: | :---: |
-| **YOLO11-m Vision** | `imgsz=960` | ~605 ms / frame | ~1.65 FPS raw |
-| **YOLO11-m Vision** | `imgsz=640` | ~301 ms / frame | ~3.32 FPS raw |
-| **DSP Cry-VAD + ResNet18** | 16 kHz Mono (2.5s window) | ~15 ms / window | Continuous background |
-| **End-to-End Pipeline** | `frame_skip=4`, `imgsz=960` | - | ~3.71 FPS effective video throughput |
-
-When deployed on a GPU environment (e.g. NVIDIA Tesla T4 or RTX 3060+), the vision model achieves 45 - 65 FPS, providing full real-time monitoring speed.
-
----
-
-## 5. Security & Privacy Notice
-
-This repository strictly enforces confidentiality:
-- All raw datasets (~8 GB audio samples) are excluded via `.gitignore`.
-- No credentials, tokens, API keys, or private research papers are stored in this repository.
-- Model weights included are dedicated production checkpoints (< 50 MB) for out-of-the-box demonstration.
-
----
-
-## 6. License
-
-Proprietary - Developed by SYNEXAN Team.
+### Deploy lên Render (Miễn phí / URL cố định)
+1. Push repo lên GitHub.
+2. Trên Render, chọn **New -> Blueprint** và trỏ tới file `render.yaml` ở thư mục gốc.
+3. Nhập biến môi trường bí mật: `GEMINI_API_KEY` (dùng chung cho cả Vision & Audio).
+4. Sau khi có URL cố định (ví dụ `https://babecry-cloud-api.onrender.com`), cập nhật `DEFAULT_API_BASE_URL` trong `frontend/js/app.js` và push để Vercel tự deploy.

@@ -1,0 +1,24 @@
+FROM python:3.11-slim
+
+# Install ffmpeg for fast video audio extraction and OpenCV runtime libs
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ffmpeg \
+    libglib2.0-0 \
+    libsm6 \
+    libxext6 \
+    libxrender1 \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+COPY backend/requirements.txt ./requirements.txt
+RUN pip install --no-cache-dir -r requirements.txt
+
+COPY backend/ ./
+COPY frontend/VIDEO_TEST/ ./VIDEO_TEST/
+
+ENV PORT=8000
+ENV VIDEO_TEST_DIR=/app/VIDEO_TEST
+EXPOSE 8000
+
+CMD ["sh", "-c", "uvicorn server:app --host 0.0.0.0 --port ${PORT:-8000}"]

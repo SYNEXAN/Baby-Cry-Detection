@@ -5,9 +5,78 @@
  * Ready for Remote API Server (configure API_BASE_URL)
  */
 
-// Base URL for API calls. Empty string uses current host (http://127.0.0.1:8000).
-// In future, set this to the remote cloud server endpoint, e.g. "https://api.synexan.com"
-const API_BASE_URL = window.location.origin;
+// Base URL for Backend API calls (Cloud API Backend on Render/Railway or Localhost).
+// Priority: 1) ?api=https://... query param (saved to localStorage), 2) localStorage, 3) DEFAULT_API_BASE_URL
+// After deploying backend to Render/Railway, update DEFAULT_API_BASE_URL to your permanent HTTPS URL.
+const DEFAULT_API_BASE_URL = "http://localhost:8000";
+const USE_LEGACY_KAGGLE_GIST = false;
+const GIST_ID = "ec32a46e3fc303212389a970c68466aa";
+const GIST_FILENAME = "babecry_api.json";
+const GIST_API_ENDPOINT = `https://api.github.com/gists/${GIST_ID}`;
+const GIST_RAW_URL = `https://gist.githubusercontent.com/Luan2004/${GIST_ID}/raw/${GIST_FILENAME}`;
+
+const urlParams = new URLSearchParams(window.location.search);
+const apiFromQuery = urlParams.get("api");
+if (apiFromQuery) {
+    localStorage.setItem("babecry_api_base_url", apiFromQuery.replace(/\/+$/, ""));
+}
+let API_BASE_URL = (
+    localStorage.getItem("babecry_api_base_url") || DEFAULT_API_BASE_URL
+).replace(/\/+$/, "");
+
+function extractApiUrlFromGistContent(rawText) {
+    if (!rawText) return "";
+    try {
+        const parsed = JSON.parse(rawText);
+        if (parsed && typeof parsed.api_url === "string") {
+            return parsed.api_url.trim().replace(/\/+$/, "");
+        }
+    } catch (_) {
+        const match = rawText.match(/https:\/\/[a-zA-Z0-9.-]+/);
+        if (match) return match[0].trim().replace(/\/+$/, "");
+    }
+    return "";
+}
+
+async function syncApiBaseUrlFromGist() {
+    if (!USE_LEGACY_KAGGLE_GIST || apiFromQuery) return;
+    const fetchWithTimeout = (url) => {
+        const opts = { cache: "no-store" };
+        if (typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function") {
+            opts.signal = AbortSignal.timeout(4000);
+        }
+        return fetch(url, opts);
+    };
+
+    try {
+        const resp = await fetchWithTimeout(GIST_API_ENDPOINT);
+        if (resp.ok) {
+            const gist = await resp.json();
+            const content = gist?.files?.[GIST_FILENAME]?.content;
+            const url = extractApiUrlFromGistContent(content);
+            if (url) {
+                API_BASE_URL = url;
+                localStorage.setItem("babecry_api_base_url", url);
+                return;
+            }
+        }
+    } catch (err) {
+        console.warn("Gist API lookup failed, trying raw gist:", err);
+    }
+
+    try {
+        const resp = await fetchWithTimeout(`${GIST_RAW_URL}?t=${Date.now()}`);
+        if (resp.ok) {
+            const url = extractApiUrlFromGistContent(await resp.text());
+            if (url) {
+                API_BASE_URL = url;
+                localStorage.setItem("babecry_api_base_url", url);
+            }
+        }
+    } catch (err) {
+        console.warn("Raw Gist lookup failed, using fallback API_BASE_URL:", err);
+    }
+}
 
 // DOM Elements
 const inputVideo = document.getElementById("inputVideo");
@@ -16,10 +85,23 @@ const fileInput = document.getElementById("fileInput");
 
 const outputFrame = document.getElementById("outputFrame");
 const resultPlaceholder = document.getElementById("resultPlaceholder");
+const resultViewer = document.getElementById("resultViewer");
 
+// Output Video Controls Elements (Native video player controls)
+const outputControls = document.getElementById("outputControls");
+const outPlayPauseBtn = document.getElementById("outPlayPauseBtn");
+const iconPlay = document.getElementById("iconPlay");
+const iconPause = document.getElementById("iconPause");
+const outSeekbar = document.getElementById("outSeekbar");
+const outTimeText = document.getElementById("outTimeText");
+const outFullscreenBtn = document.getElementById("outFullscreenBtn");
+
+const addVideoBtn = document.getElementById("addVideoBtn");
+const cameraBtn = document.getElementById("cameraBtn");
 const runBtn = document.getElementById("runBtn");
 const stopBtn = document.getElementById("stopBtn");
 const statusBanner = document.getElementById("statusBanner");
+const backendStatusDot = document.getElementById("backendStatusDot");
 
 const visionStatus = document.getElementById("visionStatus");
 const audioStatus = document.getElementById("audioStatus");
@@ -30,42 +112,89 @@ const examplesGrid = document.getElementById("examplesGrid");
 let currentVideoPath = "";
 let eventSource = null;
 let isAnalyzing = false;
+let cameraStream = null;
+let isCameraActive = false;
+let cameraLoopTimer = null;
+let cameraAbortController = null;
+let cameraCanvas = null;
+let cameraAudioCtx = null;
+let cameraAudioProcessor = null;
+let cameraAudioSource = null;
+let cameraPcmRing = new Float32Array(16000 * 2); // 2s rolling buffer at 16kHz
+let cameraPcmFilled = 0;
+let cameraSessionId = "cam_init";
+let cameraLastFrameMs = 0;
+let cameraLastAudioSentMs = 0;
 
-// 1. Initial Load: Fetch Test Examples with Visual Thumbnails
+const DEFAULT_EXAMPLES = [
+    {
+        filename: "280167556-female-teacher-checking-kids-d.mp4",
+        path: "VIDEO_TEST/280167556-female-teacher-checking-kids-d.mp4",
+        thumbnail_url: "thumbnails/280167556-female-teacher-checking-kids-d.jpg"
+    },
+    {
+        filename: "050870650-preschool-children-are-early-c.mp4",
+        path: "VIDEO_TEST/050870650-preschool-children-are-early-c.mp4",
+        thumbnail_url: "thumbnails/050870650-preschool-children-are-early-c.jpg"
+    },
+    {
+        filename: "sd_watermarked_preview.mp4",
+        path: "VIDEO_TEST/sd_watermarked_preview.mp4",
+        thumbnail_url: "thumbnails/sd_watermarked_preview.jpg"
+    },
+    {
+        filename: "fromYout10s.mp4",
+        path: "VIDEO_TEST/fromYout10s.mp4",
+        thumbnail_url: "thumbnails/fromYout10s.jpg"
+    }
+];
+
+function renderExamples(examples) {
+    examplesGrid.innerHTML = "";
+    examples.forEach((ex, idx) => {
+        const card = document.createElement("div");
+        card.className = "example-card";
+        card.innerHTML = `
+            <div class="example-thumb-wrapper">
+                <img class="example-thumb-img" src="${ex.thumbnail_url}" alt="${ex.filename}">
+            </div>
+            <div class="example-name">${ex.filename}</div>
+        `;
+        card.addEventListener("click", () => {
+            selectExample(ex.path, card, ex.thumbnail_url);
+        });
+        examplesGrid.appendChild(card);
+
+        // Auto-select first example video
+        if (idx === 0 && !currentVideoPath) {
+            selectExample(ex.path, card, ex.thumbnail_url);
+        }
+    });
+}
+
+// 1. Initial Load: Fetch Test Examples with Visual Thumbnails (fallback to static VIDEO_TEST/)
 async function loadExamples() {
     try {
         const response = await fetch(`${API_BASE_URL}/api/examples`);
-        if (!response.ok) return;
+        if (!response.ok) {
+            renderExamples(DEFAULT_EXAMPLES);
+            return;
+        }
         const data = await response.json();
-        const examples = data.examples || [];
-
-        examplesGrid.innerHTML = "";
-        examples.forEach((ex, idx) => {
-            const card = document.createElement("div");
-            card.className = "example-card";
-            card.innerHTML = `
-                <div class="example-thumb-wrapper">
-                    <img class="example-thumb-img" src="${ex.thumbnail_url}" alt="${ex.filename}">
-                </div>
-                <div class="example-name">${ex.filename}</div>
-            `;
-            card.addEventListener("click", () => {
-                selectExample(ex.path, card, ex.thumbnail_url);
-            });
-            examplesGrid.appendChild(card);
-
-            // Auto-select first example video
-            if (idx === 0 && !currentVideoPath) {
-                selectExample(ex.path, card, ex.thumbnail_url);
-            }
-        });
+        const backendByName = new Map((data.examples || []).map(ex => [ex.filename, ex]));
+        const examples = DEFAULT_EXAMPLES.map(ex => backendByName.get(ex.filename) || ex);
+        renderExamples(examples);
     } catch (err) {
-        console.error("Error loading examples:", err);
+        console.warn("Backend unavailable, loading static VIDEO_TEST examples:", err);
+        renderExamples(DEFAULT_EXAMPLES);
     }
 }
 
 // 2. Select an Example Video
 function selectExample(path, cardElement, thumbnailUrl) {
+    if (cameraStream) {
+        stopCameraStream();
+    }
     if (isAnalyzing) {
         stopAnalysis();
     }
@@ -78,8 +207,13 @@ function selectExample(path, cardElement, thumbnailUrl) {
         cardElement.classList.add("selected");
     }
 
-    // Set video src and poster for visual frame 1
-    inputVideo.src = `${API_BASE_URL}/api/video?path=${encodeURIComponent(path)}`;
+    // Serve static VIDEO_TEST/ directly from Frontend/Vercel when available; uploaded videos come from backend
+    inputVideo.srcObject = null;
+    inputVideo.muted = false;
+    inputVideo.controls = true;
+    inputVideo.src = path.startsWith("VIDEO_TEST/")
+        ? path
+        : `${API_BASE_URL}/api/video?path=${encodeURIComponent(path)}`;
     if (thumbnailUrl) {
         inputVideo.poster = thumbnailUrl;
     }
@@ -121,12 +255,15 @@ dropzone.addEventListener("drop", (e) => {
 });
 
 async function handleUploadFile(file) {
+    if (cameraStream) {
+        stopCameraStream();
+    }
     if (isAnalyzing) {
         stopAnalysis();
     }
 
     // Unselect examples
-    document.querySelectorAll(".examples-table tbody tr").forEach(r => r.classList.remove("selected"));
+    document.querySelectorAll(".example-card").forEach(c => c.classList.remove("selected"));
 
     const formData = new FormData();
     formData.append("file", file);
@@ -134,7 +271,7 @@ async function handleUploadFile(file) {
     statusBanner.className = "status-banner";
     statusBanner.style.backgroundColor = "#F1F5F9";
     statusBanner.style.color = "#475569";
-    statusBanner.textContent = `DANG TAI LEN: ${file.name} (${(file.size / (1024 * 1024)).toFixed(2)} MB)...`;
+    statusBanner.textContent = `ĐANG TẢI LÊN: ${file.name} (${(file.size / (1024 * 1024)).toFixed(2)} MB)...`;
 
     try {
         const response = await fetch(`${API_BASE_URL}/api/upload`, {
@@ -143,22 +280,289 @@ async function handleUploadFile(file) {
         });
 
         if (!response.ok) {
-            throw new Error("Loi khi tai len video.");
+            throw new Error("Lỗi khi tải lên video.");
         }
 
         const data = await response.json();
         currentVideoPath = data.path;
 
+        inputVideo.srcObject = null;
+        inputVideo.muted = false;
+        inputVideo.controls = true;
+        inputVideo.poster = "";
         inputVideo.src = `${API_BASE_URL}/api/video?path=${encodeURIComponent(currentVideoPath)}`;
         inputVideo.style.display = "block";
         dropzone.style.display = "none";
         inputVideo.load();
 
-        statusBanner.textContent = `SAN SANG: Da tai len thanh cong ${data.filename}. Vui long bam "Phan Tich Video".`;
+        statusBanner.textContent = `SẴN SÀNG: Đã tải lên thành công ${data.filename}. Vui lòng bấm "Phân Tích Video".`;
         resetOutputs();
+        return true;
     } catch (err) {
         console.error("Upload failed:", err);
-        statusBanner.textContent = `LOI: Khong the tai len video. Vui long thu lai.`;
+        statusBanner.textContent = `LỖI: Không thể tải lên video. Vui lòng thử lại.`;
+        return false;
+    }
+}
+
+// 3b. Real-Time Computer Camera Capture & Live Analysis
+function resetCameraButton() {
+    if (cameraBtn) {
+        cameraBtn.textContent = "Bật Camera";
+        cameraBtn.classList.remove("camera-active");
+    }
+}
+
+function downsampleTo16k(inputFloat32, inputSampleRate) {
+    if (inputSampleRate === 16000) return inputFloat32;
+    const ratio = inputSampleRate / 16000;
+    const outLen = Math.floor(inputFloat32.length / ratio);
+    const out = new Float32Array(outLen);
+    for (let i = 0; i < outLen; i++) {
+        out[i] = inputFloat32[Math.floor(i * ratio)];
+    }
+    return out;
+}
+
+function appendAudioToRing(samples16k) {
+    const cap = cameraPcmRing.length;
+    if (samples16k.length >= cap) {
+        cameraPcmRing.set(samples16k.subarray(samples16k.length - cap));
+        cameraPcmFilled = cap;
+        return;
+    }
+    const shift = samples16k.length;
+    cameraPcmRing.copyWithin(0, shift);
+    cameraPcmRing.set(samples16k, cap - shift);
+    cameraPcmFilled = Math.min(cap, cameraPcmFilled + shift);
+}
+
+function getCameraAudioBase64() {
+    if (cameraPcmFilled < 4000) return "";
+    const slice = cameraPcmRing.subarray(cameraPcmRing.length - cameraPcmFilled);
+    const bytes = new Uint8Array(slice.buffer, slice.byteOffset, slice.byteLength);
+    let binary = "";
+    const chunk = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunk) {
+        binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+    }
+    return btoa(binary);
+}
+
+function stopCameraStream() {
+    isCameraActive = false;
+    if (cameraLoopTimer) {
+        clearTimeout(cameraLoopTimer);
+        cameraLoopTimer = null;
+    }
+    if (cameraAbortController) {
+        try { cameraAbortController.abort(); } catch (_) {}
+        cameraAbortController = null;
+    }
+    if (cameraAudioProcessor) {
+        try { cameraAudioProcessor.disconnect(); } catch (_) {}
+        cameraAudioProcessor = null;
+    }
+    if (cameraAudioSource) {
+        try { cameraAudioSource.disconnect(); } catch (_) {}
+        cameraAudioSource = null;
+    }
+    if (cameraAudioCtx) {
+        try { cameraAudioCtx.close(); } catch (_) {}
+        cameraAudioCtx = null;
+    }
+    cameraPcmFilled = 0;
+    cameraLastFrameMs = 0;
+
+    if (cameraStream) {
+        cameraStream.getTracks().forEach(track => track.stop());
+        cameraStream = null;
+    }
+    inputVideo.srcObject = null;
+    inputVideo.muted = false;
+    inputVideo.controls = true;
+    stopBtn.disabled = !isAnalyzing;
+    runBtn.disabled = isAnalyzing;
+    resetCameraButton();
+}
+
+async function runCameraRealtimeLoop() {
+    if (!isCameraActive || !cameraStream) return;
+    let frameHadError = false;
+
+    try {
+        if (inputVideo.readyState >= 2 && inputVideo.videoWidth > 0) {
+            if (!cameraCanvas) {
+                cameraCanvas = document.createElement("canvas");
+            }
+            const maxW = 480;
+            const scale = inputVideo.videoWidth > maxW ? (maxW / inputVideo.videoWidth) : 1;
+            cameraCanvas.width = Math.round(inputVideo.videoWidth * scale);
+            cameraCanvas.height = Math.round(inputVideo.videoHeight * scale);
+            const ctx = cameraCanvas.getContext("2d");
+            ctx.drawImage(inputVideo, 0, 0, cameraCanvas.width, cameraCanvas.height);
+
+            const blob = await new Promise(res => cameraCanvas.toBlob(res, "image/jpeg", 0.65));
+            if (blob && isCameraActive) {
+                const formData = new FormData();
+                formData.append("frame", blob, "frame.jpg");
+                const nowMs = Date.now();
+                if (nowMs - cameraLastAudioSentMs >= 1000) {
+                    const audioB64 = getCameraAudioBase64();
+                    if (audioB64) {
+                        formData.append("audio_b64", audioB64);
+                        cameraLastAudioSentMs = nowMs;
+                    }
+                }
+                const dtSec = cameraLastFrameMs ? Math.min(2.0, (nowMs - cameraLastFrameMs) / 1000) : 0.25;
+                cameraLastFrameMs = nowMs;
+                formData.append("session_id", cameraSessionId);
+                formData.append("dt_sec", dtSec.toFixed(3));
+
+                cameraAbortController = new AbortController();
+                const resp = await fetch(`${API_BASE_URL}/api/analyze/frame`, {
+                    method: "POST",
+                    body: formData,
+                    signal: cameraAbortController.signal,
+                });
+
+                if (!resp.ok) {
+                    statusBanner.className = "status-banner";
+                    statusBanner.style.backgroundColor = "#FEE2E2";
+                    statusBanner.style.color = "#991B1B";
+                    if (resp.status === 404) {
+                        const msg = "LỖI: Backend trên Kaggle chưa có API /api/analyze/frame. Vui lòng import lại babecry.ipynb mới lên Kaggle.";
+                        statusBanner.textContent = msg;
+                        resultPlaceholder.textContent = msg;
+                    } else {
+                        const msg = `LỖI CAMERA (HTTP ${resp.status}): Không thể phân tích khung hình.`;
+                        statusBanner.textContent = msg;
+                        resultPlaceholder.textContent = msg;
+                    }
+                    stopCameraStream();
+                    return;
+                }
+
+                if (isCameraActive) {
+                    const data = await resp.json();
+
+                    resultPlaceholder.style.display = "none";
+                    outputFrame.style.display = "block";
+                    outputFrame.src = `data:image/jpeg;base64,${data.frame_b64}`;
+
+                    statusBanner.className = "status-banner active";
+                    statusBanner.style.backgroundColor = data.color;
+                    statusBanner.style.color = "#FFFFFF";
+                    statusBanner.innerHTML = `
+                        <div class="banner-title">${data.title}</div>
+                        <div class="banner-desc">${data.description}</div>
+                    `;
+                    visionStatus.textContent = data.vision_text;
+                    audioStatus.textContent = data.audio_text;
+                    causeStatus.textContent = data.cause_text;
+                }
+            }
+        }
+    } catch (err) {
+        if (err.name !== "AbortError") {
+            frameHadError = true;
+            console.warn("Realtime camera frame error:", err);
+            if (isCameraActive) {
+                statusBanner.className = "status-banner";
+                statusBanner.style.backgroundColor = "#FEE2E2";
+                statusBanner.style.color = "#991B1B";
+                const msg = `LỖI KẾT NỐI CAMERA: Không gọi được backend (${API_BASE_URL}). Đang thử lại...`;
+                statusBanner.textContent = msg;
+                if (outputFrame.style.display === "none") {
+                    resultPlaceholder.textContent = msg;
+                }
+            }
+        }
+    }
+
+    if (isCameraActive) {
+        const delay = frameHadError ? 500 : ((inputVideo.readyState >= 2 && inputVideo.videoWidth > 0) ? 0 : 50);
+        cameraLoopTimer = setTimeout(runCameraRealtimeLoop, delay);
+    }
+}
+
+async function startCamera() {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        alert("Trình duyệt không hỗ trợ truy cập Camera.");
+        return;
+    }
+
+    if (isAnalyzing) {
+        stopAnalysis();
+    }
+
+    try {
+        try {
+            cameraStream = await navigator.mediaDevices.getUserMedia({
+                video: { width: { ideal: 640 }, height: { ideal: 480 } },
+                audio: true,
+            });
+        } catch (_) {
+            cameraStream = await navigator.mediaDevices.getUserMedia({
+                video: { width: { ideal: 640 }, height: { ideal: 480 } },
+                audio: false,
+            });
+        }
+
+        document.querySelectorAll(".example-card").forEach(c => c.classList.remove("selected"));
+        currentVideoPath = "";
+
+        inputVideo.src = "";
+        inputVideo.poster = "";
+        inputVideo.srcObject = cameraStream;
+        inputVideo.muted = true;
+        inputVideo.controls = false;
+        inputVideo.style.display = "block";
+        dropzone.style.display = "none";
+        await inputVideo.play();
+
+        if (cameraStream.getAudioTracks().length > 0) {
+            try {
+                const AudioCtx = window.AudioContext || window.webkitAudioContext;
+                cameraAudioCtx = new AudioCtx();
+                cameraAudioSource = cameraAudioCtx.createMediaStreamSource(cameraStream);
+                cameraAudioProcessor = cameraAudioCtx.createScriptProcessor(4096, 1, 1);
+                cameraAudioProcessor.onaudioprocess = (e) => {
+                    if (!isCameraActive) return;
+                    const ch0 = e.inputBuffer.getChannelData(0);
+                    appendAudioToRing(downsampleTo16k(ch0, cameraAudioCtx.sampleRate));
+                };
+                cameraAudioSource.connect(cameraAudioProcessor);
+                cameraAudioProcessor.connect(cameraAudioCtx.destination);
+            } catch (audioErr) {
+                console.warn("WebAudio capture unavailable:", audioErr);
+            }
+        }
+
+        isCameraActive = true;
+        cameraSessionId = `cam_${Date.now()}`;
+        cameraLastFrameMs = Date.now();
+        cameraLastAudioSentMs = 0;
+        runBtn.disabled = true;
+        stopBtn.disabled = false;
+
+        if (cameraBtn) {
+            cameraBtn.textContent = "Tắt Camera";
+            cameraBtn.classList.add("camera-active");
+        }
+
+        resetOutputs();
+        resultPlaceholder.textContent = "Đang kết nối camera trực tiếp (Realtime)...";
+        statusBanner.className = "status-banner";
+        statusBanner.style.backgroundColor = "#FEF3C7";
+        statusBanner.style.color = "#92400E";
+        statusBanner.textContent = "CAMERA REALTIME: Đang phân tích hình ảnh và âm thanh trực tiếp...";
+
+        runCameraRealtimeLoop();
+    } catch (err) {
+        console.error("Camera access error:", err);
+        stopCameraStream();
+        statusBanner.textContent = "LỖI: Không thể mở camera máy tính. Vui lòng kiểm tra quyền truy cập camera.";
     }
 }
 
@@ -167,16 +571,81 @@ function resetOutputs() {
     outputFrame.style.display = "none";
     outputFrame.src = "";
     resultPlaceholder.style.display = "block";
+    resultPlaceholder.textContent = 'Chưa có khung hình nhận diện. Vui lòng chọn video và bấm "Phân Tích Video".';
 
     visionStatus.textContent = "-";
     audioStatus.textContent = "-";
     causeStatus.textContent = "-";
+
+    bufferedSteps = [];
+    currentPlayIdx = 0;
+    isPlaybackStarted = false;
+    isPaused = true;
+    if (playbackInterval) {
+        clearInterval(playbackInterval);
+        playbackInterval = null;
+    }
+    if (iconPlay && iconPause) {
+        iconPlay.style.display = "block";
+        iconPause.style.display = "none";
+    }
+    if (outPlayPauseBtn) {
+        outPlayPauseBtn.title = "Tiếp tục";
+    }
+    if (outSeekbar) {
+        outSeekbar.value = 0;
+        outSeekbar.max = 100;
+    }
+    if (outTimeText) {
+        const dur = (inputVideo && Number.isFinite(inputVideo.duration)) ? inputVideo.duration : 0;
+        outTimeText.textContent = `0:00 / ${formatTime(dur)}`;
+    }
 }
 
-// 5. Start Streaming Analysis
+let bufferedSteps = [];
+let playbackInterval = null;
+let currentPlayIdx = 0;
+let isPlaybackStarted = false;
+let isPaused = false;
+let isUserDraggingSeekBar = false;
+
+// Time formatting helper: m:ss (matches native video controls)
+function formatTime(seconds) {
+    if (!seconds || !Number.isFinite(seconds) || seconds < 0) return "0:00";
+    const mins = Math.floor(seconds / 60);
+    const secs = Math.floor(seconds % 60);
+    return `${mins}:${String(secs).padStart(2, "0")}`;
+}
+
+// Update Output Control Bar UI
+function updateControlsUI(step, idx) {
+    if (!step) return;
+    const total = bufferedSteps.length;
+    if (total > 0) {
+        outSeekbar.max = Math.max(1, total - 1);
+        if (!isUserDraggingSeekBar) {
+            outSeekbar.value = idx;
+        }
+    }
+
+    const curTime = step.current_time_sec || 0;
+    let totalDuration = inputVideo.duration;
+    if (!totalDuration || isNaN(totalDuration) || totalDuration === Infinity) {
+        if (bufferedSteps.length > 0) {
+            const lastStep = bufferedSteps[bufferedSteps.length - 1];
+            totalDuration = lastStep.current_time_sec || curTime;
+        } else {
+            totalDuration = curTime;
+        }
+    }
+
+    outTimeText.textContent = `${formatTime(curTime)} / ${formatTime(totalDuration)}`;
+}
+
+// 5. Start Streaming Analysis with Buffer Strategy
 function startAnalysis() {
     if (!currentVideoPath) {
-        alert("Vui long chon video mau hoac tai len video truoc khi phan tich.");
+        alert("Vui lòng chọn video mẫu hoặc tải lên video trước khi phân tích.");
         return;
     }
 
@@ -186,12 +655,40 @@ function startAnalysis() {
     runBtn.disabled = true;
     stopBtn.disabled = false;
 
-    resultPlaceholder.style.display = "none";
-    outputFrame.style.display = "block";
+    // Reset buffer state
+    bufferedSteps = [];
+    currentPlayIdx = 0;
+    isPlaybackStarted = false;
+    isPaused = false;
+    if (playbackInterval) {
+        clearInterval(playbackInterval);
+        playbackInterval = null;
+    }
+    if (outSeekbar) {
+        outSeekbar.value = 0;
+    }
+    if (iconPlay && iconPause) {
+        iconPlay.style.display = "block";
+        iconPause.style.display = "none";
+    }
 
-    // Play input video in sync
+    // Show waiting placeholder until first frame arrives (no 15% buffer)
+    resultPlaceholder.style.display = "block";
+    resultPlaceholder.textContent = "Đang phân tích và phát trực tiếp từng khung hình...";
+    outputFrame.style.display = "none";
+    outputFrame.src = "";
+
+    // Keep input video paused until first frame arrives
+    inputVideo.pause();
     inputVideo.currentTime = 0;
-    inputVideo.play().catch(() => {});
+
+    statusBanner.className = "status-banner active";
+    statusBanner.style.backgroundColor = "#2563EB";
+    statusBanner.style.color = "#FFFFFF";
+    statusBanner.innerHTML = `
+        <div class="banner-title">[TRỰC TIẾP] Đang phân tích video...</div>
+        <div class="banner-desc">Khung hình kết quả sẽ hiển thị ngay khi backend xử lý xong khung hình đầu tiên.</div>
+    `;
 
     const streamUrl = `${API_BASE_URL}/api/analyze/stream?video_path=${encodeURIComponent(currentVideoPath)}`;
     eventSource = new EventSource(streamUrl);
@@ -201,27 +698,26 @@ function startAnalysis() {
             const data = JSON.parse(event.data);
 
             if (data.event === "done") {
-                finishAnalysis();
+                if (!isPlaybackStarted) {
+                    startPlayback();
+                }
+                if (eventSource) {
+                    eventSource.close();
+                    eventSource = null;
+                }
+                if (outputControls) {
+                    outSeekbar.max = Math.max(1, bufferedSteps.length - 1);
+                }
                 return;
             }
 
             if (data.event === "step") {
-                // Update live video frame with annotations
-                outputFrame.src = `data:image/jpeg;base64,${data.frame_b64}`;
-
-                // Update Safety Status Banner
-                statusBanner.className = "status-banner active";
-                statusBanner.style.backgroundColor = data.color || "#059669";
-                statusBanner.style.color = "#FFFFFF";
-                statusBanner.innerHTML = `
-                    <div class="banner-title">${data.title}</div>
-                    <div class="banner-desc">${data.description}</div>
-                `;
-
-                // Update Metric KPI Cards
-                visionStatus.textContent = data.vision_text;
-                audioStatus.textContent = data.audio_text;
-                causeStatus.textContent = data.cause_text;
+                bufferedSteps.push(data);
+                if (!isPlaybackStarted) {
+                    startPlayback();
+                } else {
+                    outSeekbar.max = Math.max(1, bufferedSteps.length - 1);
+                }
             }
         } catch (err) {
             console.error("Error processing SSE message:", err);
@@ -229,9 +725,113 @@ function startAnalysis() {
     };
 
     eventSource.onerror = (err) => {
-        console.warn("SSE connection closed or error occurred:", err);
-        finishAnalysis();
+        console.warn("SSE connection closed:", err);
+        if (eventSource) {
+            eventSource.close();
+            eventSource = null;
+        }
+        if (!isPlaybackStarted && bufferedSteps.length > 0) {
+            startPlayback();
+        }
     };
+}
+
+// 6. Playback from Buffer
+function startPlayback() {
+    if (isPlaybackStarted) return;
+    isPlaybackStarted = true;
+
+    resultPlaceholder.style.display = "none";
+    outputFrame.style.display = "block";
+    if (outSeekbar) {
+        outSeekbar.max = Math.max(1, bufferedSteps.length - 1);
+    }
+
+    resumePlayback();
+}
+
+function resumePlayback() {
+    if (bufferedSteps.length === 0) return;
+    isPaused = false;
+    if (playbackInterval) {
+        clearInterval(playbackInterval);
+    }
+
+    // If reached end, restart from beginning
+    if (currentPlayIdx >= bufferedSteps.length) {
+        currentPlayIdx = 0;
+    }
+
+    if (iconPlay && iconPause) {
+        iconPlay.style.display = "none";
+        iconPause.style.display = "block";
+    }
+    if (outPlayPauseBtn) {
+        outPlayPauseBtn.title = "Tạm dừng";
+    }
+    if (resultViewer) {
+        resultViewer.classList.add("playing");
+    }
+
+    const scheduleNextFrame = () => {
+        if (isPaused) return;
+        if (currentPlayIdx < bufferedSteps.length) {
+            const step = bufferedSteps[currentPlayIdx];
+            renderStep(step);
+            updateControlsUI(step, currentPlayIdx);
+
+            const nextStep = bufferedSteps[currentPlayIdx + 1];
+            let delayMs = 80;
+            if (nextStep && typeof step.current_time_sec === "number" && typeof nextStep.current_time_sec === "number") {
+                const dtMs = Math.round((nextStep.current_time_sec - step.current_time_sec) * 1000);
+                if (dtMs > 0) delayMs = Math.min(500, Math.max(25, dtMs));
+            }
+            currentPlayIdx++;
+            playbackInterval = setTimeout(scheduleNextFrame, delayMs);
+        } else {
+            // Reached current buffer end
+            if (!eventSource) {
+                pausePlayback();
+            } else {
+                playbackInterval = setTimeout(scheduleNextFrame, 50);
+            }
+        }
+    };
+    scheduleNextFrame();
+}
+
+function pausePlayback() {
+    isPaused = true;
+    if (playbackInterval) {
+        clearInterval(playbackInterval);
+        playbackInterval = null;
+    }
+    if (iconPlay && iconPause) {
+        iconPlay.style.display = "block";
+        iconPause.style.display = "none";
+    }
+    if (outPlayPauseBtn) {
+        outPlayPauseBtn.title = "Tiếp tục";
+    }
+    if (resultViewer) {
+        resultViewer.classList.remove("playing");
+    }
+}
+
+function renderStep(data) {
+    outputFrame.src = `data:image/jpeg;base64,${data.frame_b64}`;
+
+    statusBanner.className = "status-banner active";
+    statusBanner.style.backgroundColor = data.color || "#059669";
+    statusBanner.style.color = "#FFFFFF";
+    statusBanner.innerHTML = `
+        <div class="banner-title">${data.title}</div>
+        <div class="banner-desc">${data.description}</div>
+    `;
+
+    visionStatus.textContent = data.vision_text;
+    audioStatus.textContent = data.audio_text;
+    causeStatus.textContent = data.cause_text;
 }
 
 // 7. Stop Analysis
@@ -240,22 +840,160 @@ function stopAnalysis() {
         eventSource.close();
         eventSource = null;
     }
-    inputVideo.pause();
+    if (playbackInterval) {
+        clearInterval(playbackInterval);
+        playbackInterval = null;
+    }
     isAnalyzing = false;
+    isPaused = true;
     runBtn.disabled = false;
     stopBtn.disabled = true;
+    if (iconPlay && iconPause) {
+        iconPlay.style.display = "block";
+        iconPause.style.display = "none";
+    }
+    if (outPlayPauseBtn) {
+        outPlayPauseBtn.title = "Tiếp tục";
+    }
+    if (resultViewer) {
+        resultViewer.classList.remove("playing");
+    }
 }
 
-function finishAnalysis() {
-    stopAnalysis();
-    console.log("Analysis stream completed.");
+// Control Bar & Interaction Event Listeners
+outPlayPauseBtn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    if (!isAnalyzing && bufferedSteps.length === 0) {
+        startAnalysis();
+        return;
+    }
+    if (isPaused) {
+        resumePlayback();
+    } else {
+        pausePlayback();
+    }
+});
+
+outputFrame.addEventListener("click", () => {
+    if (!isAnalyzing && bufferedSteps.length === 0) {
+        startAnalysis();
+        return;
+    }
+    if (isPaused) {
+        resumePlayback();
+    } else {
+        pausePlayback();
+    }
+});
+
+inputVideo.addEventListener("loadedmetadata", () => {
+    if (inputVideo.duration && Number.isFinite(inputVideo.duration)) {
+        if (outTimeText) {
+            outTimeText.textContent = `0:00 / ${formatTime(inputVideo.duration)}`;
+        }
+    }
+});
+
+if (outFullscreenBtn) {
+    outFullscreenBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const target = document.getElementById("outputPanel") || resultViewer;
+        if (!document.fullscreenElement) {
+            target.requestFullscreen().catch(() => {});
+        } else {
+            document.exitFullscreen().catch(() => {});
+        }
+    });
 }
 
-// Event Bindings
+outSeekbar.addEventListener("input", () => {
+    isUserDraggingSeekBar = true;
+    const idx = parseInt(outSeekbar.value, 10);
+    if (idx >= 0 && idx < bufferedSteps.length) {
+        const step = bufferedSteps[idx];
+        renderStep(step);
+        updateControlsUI(step, idx);
+    }
+});
+
+outSeekbar.addEventListener("change", () => {
+    isUserDraggingSeekBar = false;
+    const idx = parseInt(outSeekbar.value, 10);
+    if (idx >= 0 && idx < bufferedSteps.length) {
+        currentPlayIdx = idx;
+        const step = bufferedSteps[idx];
+        renderStep(step);
+        updateControlsUI(step, idx);
+    }
+});
+
+// Action Button Event Bindings
+if (addVideoBtn) {
+    addVideoBtn.addEventListener("click", () => {
+        fileInput.value = "";
+        fileInput.click();
+    });
+}
+if (cameraBtn) {
+    cameraBtn.addEventListener("click", () => {
+        if (isCameraActive) {
+            stopCameraStream();
+            statusBanner.className = "status-banner";
+            statusBanner.style.backgroundColor = "#F1F5F9";
+            statusBanner.style.color = "#475569";
+            statusBanner.textContent = "TRẠNG THÁI: Đã tắt camera.";
+        } else {
+            startCamera();
+        }
+    });
+}
 runBtn.addEventListener("click", startAnalysis);
-stopBtn.addEventListener("click", stopAnalysis);
+stopBtn.addEventListener("click", () => {
+    if (isCameraActive) {
+        stopCameraStream();
+        statusBanner.className = "status-banner";
+        statusBanner.style.backgroundColor = "#F1F5F9";
+        statusBanner.style.color = "#475569";
+        statusBanner.textContent = "TRẠNG THÁI: Đã dừng camera.";
+    } else {
+        stopAnalysis();
+    }
+});
+
+async function checkBackendHealth() {
+    if (!backendStatusDot) return false;
+    try {
+        const opts = { cache: "no-store" };
+        if (typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function") {
+            opts.signal = AbortSignal.timeout(4000);
+        }
+        const resp = await fetch(`${API_BASE_URL}/health`, opts);
+        if (resp.ok) {
+            backendStatusDot.classList.remove("disconnected");
+            backendStatusDot.classList.add("connected");
+            backendStatusDot.title = `Đã kết nối backend (${API_BASE_URL})`;
+            return true;
+        }
+    } catch (_) {}
+
+    backendStatusDot.classList.remove("connected");
+    backendStatusDot.classList.add("disconnected");
+    backendStatusDot.title = `Mất kết nối backend (${API_BASE_URL}) - Bấm để kiểm tra lại`;
+    return false;
+}
+
+if (backendStatusDot) {
+    backendStatusDot.addEventListener("click", async () => {
+        backendStatusDot.title = "Đang kiểm tra kết nối backend...";
+        await syncApiBaseUrlFromGist();
+        await checkBackendHealth();
+    });
+}
 
 // Initialize on DOM Ready
-document.addEventListener("DOMContentLoaded", () => {
+document.addEventListener("DOMContentLoaded", async () => {
+    await syncApiBaseUrlFromGist();
+    checkBackendHealth();
+    setInterval(checkBackendHealth, 15000);
     loadExamples();
 });
