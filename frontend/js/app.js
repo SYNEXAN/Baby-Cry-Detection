@@ -407,7 +407,10 @@ function getCameraAudioBase64() {
     return btoa(binary);
 }
 
+let lastDrawnOverlayBoxes = [];
+
 function clearCameraOverlay() {
+    lastDrawnOverlayBoxes = [];
     const canvas = document.getElementById("cameraOverlayCanvas");
     if (canvas) {
         const ctx = canvas.getContext("2d");
@@ -416,16 +419,18 @@ function clearCameraOverlay() {
 }
 
 function drawCameraOverlayBoxes(boxes) {
+    lastDrawnOverlayBoxes = Array.isArray(boxes) ? boxes : [];
     const video = document.getElementById("liveOutputVideo");
     const canvas = document.getElementById("cameraOverlayCanvas");
     if (!video || !canvas) return;
 
-    const rect = canvas.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) return;
+    const canvasRect = canvas.getBoundingClientRect();
+    const videoRect = video.getBoundingClientRect();
+    if (canvasRect.width <= 0 || canvasRect.height <= 0 || videoRect.width <= 0 || videoRect.height <= 0) return;
 
     const dpr = window.devicePixelRatio || 1;
-    const cw = Math.round(rect.width * dpr);
-    const ch = Math.round(rect.height * dpr);
+    const cw = Math.round(canvasRect.width * dpr);
+    const ch = Math.round(canvasRect.height * dpr);
     if (canvas.width !== cw || canvas.height !== ch) {
         canvas.width = cw;
         canvas.height = ch;
@@ -435,28 +440,33 @@ function drawCameraOverlayBoxes(boxes) {
     ctx.clearRect(0, 0, cw, ch);
     if (!Array.isArray(boxes) || boxes.length === 0) return;
 
-    const vw = video.videoWidth || rect.width;
-    const vh = video.videoHeight || rect.height;
-    const containerAspect = rect.width / rect.height;
+    // Fallback to inputVideo dimensions if liveOutputVideo metadata is not ready yet
+    const vw = video.videoWidth || (!isCameraActive && inputVideo ? inputVideo.videoWidth : 0) || videoRect.width;
+    const vh = video.videoHeight || (!isCameraActive && inputVideo ? inputVideo.videoHeight : 0) || videoRect.height;
+    const containerAspect = videoRect.width / videoRect.height;
     const videoAspect = vw / vh;
 
     let drawW, drawH, offsetX, offsetY;
     if (videoAspect > containerAspect) {
-        drawW = rect.width;
-        drawH = rect.width / videoAspect;
-        offsetX = 0;
-        offsetY = (rect.height - drawH) / 2;
+        drawW = videoRect.width;
+        drawH = videoRect.width / videoAspect;
+        offsetX = (videoRect.left - canvasRect.left);
+        offsetY = (videoRect.top - canvasRect.top) + (videoRect.height - drawH) / 2;
     } else {
-        drawH = rect.height;
-        drawW = rect.height * videoAspect;
-        offsetX = (rect.width - drawW) / 2;
-        offsetY = 0;
+        drawH = videoRect.height;
+        drawW = videoRect.height * videoAspect;
+        offsetX = (videoRect.left - canvasRect.left) + (videoRect.width - drawW) / 2;
+        offsetY = (videoRect.top - canvasRect.top);
     }
+
+    const isCompact = drawW < 360;
+    const fontSize = isCompact ? 11 : 13;
+    const labelH = isCompact ? 17 : 20;
 
     ctx.save();
     ctx.scale(dpr, dpr);
-    ctx.font = "600 13px system-ui, -apple-system, sans-serif";
-    ctx.lineWidth = 2.5;
+    ctx.font = `600 ${fontSize}px system-ui, -apple-system, sans-serif`;
+    ctx.lineWidth = isCompact ? 2 : 2.5;
 
     for (const b of boxes) {
         const x1 = offsetX + b.x1 * drawW;
@@ -475,14 +485,22 @@ function drawCameraOverlayBoxes(boxes) {
         ctx.strokeRect(x1, y1, bw, bh);
 
         const tw = ctx.measureText(label).width;
-        const th = 20;
-        const ly = Math.max(0, y1 - th);
+        const badgeW = tw + 8;
+        const lx = Math.max(offsetX, Math.min(offsetX + drawW - badgeW, x1));
+        const ly = Math.max(offsetY, y1 - labelH);
         ctx.fillStyle = color;
-        ctx.fillRect(x1, ly, tw + 10, th);
+        ctx.fillRect(lx, ly, badgeW, labelH);
         ctx.fillStyle = "#000000";
-        ctx.fillText(label, x1 + 5, ly + 14);
+        ctx.fillText(label, lx + 4, ly + labelH - (isCompact ? 4 : 6));
     }
     ctx.restore();
+}
+
+function redrawOverlayOnResize() {
+    if (lastDrawnOverlayBoxes.length === 0) return;
+    const liveStage = document.getElementById("liveCameraStage");
+    if (!liveStage || liveStage.style.display === "none") return;
+    drawCameraOverlayBoxes(lastDrawnOverlayBoxes);
 }
 
 function stopCameraStream() {
@@ -1561,6 +1579,33 @@ if (backendStatusDot) {
         await checkBackendHealth();
     });
 }
+
+// Keep overlay boxes pixel-aligned on resize, orientation change, fullscreen, and metadata load
+const liveOutputVideoEl = document.getElementById("liveOutputVideo");
+if (liveOutputVideoEl) {
+    liveOutputVideoEl.addEventListener("loadedmetadata", redrawOverlayOnResize);
+    liveOutputVideoEl.addEventListener("resize", redrawOverlayOnResize);
+}
+if (typeof ResizeObserver !== "undefined" && liveCameraStageEl) {
+    const overlayResizeObserver = new ResizeObserver(() => {
+        requestAnimationFrame(redrawOverlayOnResize);
+    });
+    overlayResizeObserver.observe(liveCameraStageEl);
+    if (liveOutputVideoEl) overlayResizeObserver.observe(liveOutputVideoEl);
+}
+window.addEventListener("resize", () => requestAnimationFrame(redrawOverlayOnResize));
+window.addEventListener("orientationchange", () => {
+    requestAnimationFrame(redrawOverlayOnResize);
+    setTimeout(redrawOverlayOnResize, 180);
+});
+document.addEventListener("fullscreenchange", () => {
+    requestAnimationFrame(redrawOverlayOnResize);
+    setTimeout(redrawOverlayOnResize, 120);
+});
+document.addEventListener("webkitfullscreenchange", () => {
+    requestAnimationFrame(redrawOverlayOnResize);
+    setTimeout(redrawOverlayOnResize, 120);
+});
 
 // Initialize on DOM Ready
 document.addEventListener("DOMContentLoaded", async () => {
