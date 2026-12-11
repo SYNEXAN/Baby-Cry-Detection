@@ -653,6 +653,8 @@ async function startCamera() {
         const liveStage = document.getElementById("liveCameraStage");
         const liveVid = document.getElementById("liveOutputVideo");
         if (liveStage && liveVid) {
+            liveVid.autoplay = true;
+            liveVid.muted = true;
             liveVid.srcObject = cameraStream;
             await liveVid.play();
             liveStage.style.display = "block";
@@ -875,9 +877,11 @@ function startAnalysis() {
         inputVideo.pause();
     }
 
-    // Preload native output video for smooth 30 FPS canvas overlay playback
+    // Preload native output video paused at 0:00 (do NOT autoplay while hidden waiting for first SSE frame)
     const liveVid = document.getElementById("liveOutputVideo");
     if (liveVid) {
+        liveVid.autoplay = false;
+        liveVid.pause();
         liveVid.srcObject = null;
         liveVid.muted = false;
         liveVid.src = mediaUrl;
@@ -1004,8 +1008,19 @@ function startPlayback() {
     resultPlaceholder.style.display = "none";
     if (isVideoOverlayMode) {
         const liveStage = document.getElementById("liveCameraStage");
+        const liveVid = document.getElementById("liveOutputVideo");
         outputFrame.style.display = "none";
         if (liveStage) liveStage.style.display = "block";
+        if (liveVid) {
+            liveVid.pause();
+            try { liveVid.currentTime = 0; } catch (_) {}
+        }
+        lastOverlayStepIdx = -1;
+        if (bufferedSteps.length > 0) {
+            renderStepMetadata(bufferedSteps[0]);
+            drawCameraOverlayBoxes(bufferedSteps[0].boxes || []);
+            lastOverlayStepIdx = 0;
+        }
     } else {
         outputFrame.style.display = "block";
         if (outSeekbar) {
