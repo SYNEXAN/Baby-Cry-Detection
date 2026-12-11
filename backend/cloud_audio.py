@@ -130,7 +130,7 @@ class CloudAudioAnalyzer:
         self.gemini_api_key = os.getenv("GEMINI_API_KEY", "").strip()
         if self.gemini_api_key.startswith("your_"):
             self.gemini_api_key = ""
-        self.gemini_model = os.getenv("GEMINI_AUDIO_MODEL", os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")).strip()
+        self.gemini_model = os.getenv("GEMINI_AUDIO_MODEL", "gemini-3.1-flash-lite").strip()
         raw_models = os.getenv(
             "GEMINI_AUDIO_MODELS",
             os.getenv("GEMINI_MODELS", DEFAULT_AUDIO_MODELS),
