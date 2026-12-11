@@ -618,6 +618,11 @@ button.secondary-btn.camera-active:hover:not(:disabled) {
 }
 
 @media (max-width: 640px) {
+    /* Hide Input Video panel on mobile so Output result stays front and center */
+    #inputPanel {
+        display: none !important;
+    }
+
     .gradio-container {
         padding: 8px 8px 24px 8px !important;
     }
@@ -651,8 +656,8 @@ button.secondary-btn.camera-active:hover:not(:disabled) {
     .media-viewer-output {
         aspect-ratio: 16 / 9;
         height: auto;
-        min-height: 195px;
-        max-height: 46vh;
+        min-height: 210px;
+        max-height: 52vh;
     }
 
     .upload-dropzone {

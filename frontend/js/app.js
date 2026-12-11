@@ -597,18 +597,21 @@ async function runCameraRealtimeLoop() {
     let frameHadError = false;
     const reqStartMs = Date.now();
 
+    const liveVid = document.getElementById("liveOutputVideo");
+    const captureVid = (liveVid && liveVid.readyState >= 2 && liveVid.videoWidth > 0) ? liveVid : inputVideo;
+
     try {
-        if (inputVideo.readyState >= 2 && inputVideo.videoWidth > 0) {
+        if (captureVid && captureVid.readyState >= 2 && captureVid.videoWidth > 0) {
             if (!cameraCanvas) {
                 cameraCanvas = document.createElement("canvas");
             }
             // Match backend 320-384px vision size on client to cut upload size by ~4x (~8KB JPEG)
             const maxW = 320;
-            const scale = inputVideo.videoWidth > maxW ? (maxW / inputVideo.videoWidth) : 1;
-            cameraCanvas.width = Math.round(inputVideo.videoWidth * scale);
-            cameraCanvas.height = Math.round(inputVideo.videoHeight * scale);
+            const scale = captureVid.videoWidth > maxW ? (maxW / captureVid.videoWidth) : 1;
+            cameraCanvas.width = Math.round(captureVid.videoWidth * scale);
+            cameraCanvas.height = Math.round(captureVid.videoHeight * scale);
             const ctx = cameraCanvas.getContext("2d");
-            ctx.drawImage(inputVideo, 0, 0, cameraCanvas.width, cameraCanvas.height);
+            ctx.drawImage(captureVid, 0, 0, cameraCanvas.width, cameraCanvas.height);
 
             const blob = await new Promise(res => cameraCanvas.toBlob(res, "image/jpeg", 0.55));
             if (blob && isCameraActive) {
@@ -701,7 +704,7 @@ async function runCameraRealtimeLoop() {
         let delay;
         if (frameHadError) {
             delay = 1000;
-        } else if (inputVideo.readyState < 2 || inputVideo.videoWidth <= 0) {
+        } else if (!captureVid || captureVid.readyState < 2 || captureVid.videoWidth <= 0) {
             delay = 40;
         } else {
             delay = Math.max(150, 2000 - elapsedMs);
@@ -743,7 +746,8 @@ async function startCamera() {
         inputVideo.controls = false;
         inputVideo.style.display = "block";
         dropzone.style.display = "none";
-        await inputVideo.play();
+        // Non-fatal on mobile where #inputPanel is hidden (liveOutputVideo plays the visible stream)
+        inputVideo.play().catch(() => {});
 
         if (cameraStream.getAudioTracks().length > 0) {
             try {
