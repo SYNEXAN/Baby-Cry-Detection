@@ -118,6 +118,7 @@ const examplesGrid = document.getElementById("examplesGrid");
 // State
 let currentVideoPath = "";
 let currentUploadedObjectUrl = "";
+let outputPreviewSeq = 0;
 let eventSource = null;
 let isAnalyzing = false;
 let cameraStream = null;
@@ -204,6 +205,96 @@ async function loadExamples() {
     }
 }
 
+function showOutputPreviewImage(imgUrl) {
+    if (!imgUrl || isCameraActive) return;
+    outputPreviewSeq += 1;
+    const liveStage = document.getElementById("liveCameraStage");
+    if (liveStage) liveStage.style.display = "none";
+    resultPlaceholder.style.display = "none";
+    outputFrame.src = imgUrl;
+    outputFrame.style.display = "block";
+}
+
+function showOutputPreviewFromVideoUrl(videoUrl) {
+    if (!videoUrl || isCameraActive) return;
+    const reqSeq = ++outputPreviewSeq;
+    const tempVid = document.createElement("video");
+    tempVid.muted = true;
+    tempVid.playsInline = true;
+    tempVid.preload = "auto";
+    tempVid.src = videoUrl;
+
+    let done = false;
+    const cleanup = () => {
+        tempVid.onloadeddata = null;
+        tempVid.onseeked = null;
+        tempVid.onerror = null;
+        tempVid.pause();
+        tempVid.removeAttribute("src");
+        tempVid.load();
+    };
+    const captureFrame = () => {
+        if (done) return;
+        done = true;
+        try {
+            if (reqSeq !== outputPreviewSeq || isCameraActive || isPlaybackStarted) return;
+            const vw = tempVid.videoWidth;
+            const vh = tempVid.videoHeight;
+            if (vw > 0 && vh > 0) {
+                const maxW = 640;
+                const scale = vw > maxW ? (maxW / vw) : 1;
+                const canvas = document.createElement("canvas");
+                canvas.width = Math.max(2, Math.round(vw * scale));
+                canvas.height = Math.max(2, Math.round(vh * scale));
+                const ctx = canvas.getContext("2d");
+                ctx.drawImage(tempVid, 0, 0, canvas.width, canvas.height);
+                const dataUrl = canvas.toDataURL("image/jpeg", 0.8);
+                if (reqSeq === outputPreviewSeq && !isCameraActive && !isPlaybackStarted) {
+                    const liveStage = document.getElementById("liveCameraStage");
+                    if (liveStage) liveStage.style.display = "none";
+                    resultPlaceholder.style.display = "none";
+                    outputFrame.src = dataUrl;
+                    outputFrame.style.display = "block";
+                }
+            }
+        } catch (err) {
+            console.warn("First-frame preview capture skipped:", err);
+        } finally {
+            cleanup();
+        }
+    };
+
+    const timer = setTimeout(() => {
+        if (!done) {
+            done = true;
+            cleanup();
+        }
+    }, 4500);
+
+    tempVid.onloadeddata = () => {
+        if (tempVid.duration && Number.isFinite(tempVid.duration) && tempVid.duration > 0.1) {
+            tempVid.onseeked = () => { clearTimeout(timer); captureFrame(); };
+            try {
+                tempVid.currentTime = Math.min(0.05, tempVid.duration / 4);
+            } catch (_) {
+                clearTimeout(timer);
+                captureFrame();
+            }
+        } else {
+            clearTimeout(timer);
+            captureFrame();
+        }
+    };
+    tempVid.onerror = () => {
+        clearTimeout(timer);
+        if (!done) {
+            done = true;
+            cleanup();
+        }
+    };
+    tempVid.load();
+}
+
 // 2. Select an Example Video
 function selectExample(path, cardElement, thumbnailUrl) {
     if (cameraStream) {
@@ -240,6 +331,11 @@ function selectExample(path, cardElement, thumbnailUrl) {
     inputVideo.load();
 
     resetOutputs();
+    if (thumbnailUrl) {
+        showOutputPreviewImage(thumbnailUrl);
+    } else {
+        showOutputPreviewFromVideoUrl(inputVideo.src);
+    }
 }
 
 // 3. File Upload Handling
@@ -601,6 +697,8 @@ async function handleUploadFile(file) {
     dropzone.style.display = "none";
     inputVideo.load();
     resetOutputs();
+    // Show first frame immediately in Output viewer (especially helpful on mobile where Input panel is hidden)
+    showOutputPreviewFromVideoUrl(currentUploadedObjectUrl);
 
     const origMB = (file.size / (1024 * 1024)).toFixed(2);
     runBtn.disabled = true;
@@ -1293,11 +1391,19 @@ function startAnalysis() {
         iconPause.style.display = "none";
     }
 
-    // Show waiting placeholder until first frame arrives (no 15% buffer)
-    resultPlaceholder.style.display = "block";
-    resultPlaceholder.textContent = "Đang phân tích và phát trực tiếp từng khung hình...";
-    outputFrame.style.display = "none";
-    outputFrame.src = "";
+    // Keep first-frame preview visible in output viewer while waiting for Batch 1 (avoids blank flicker)
+    const liveStageBefore = document.getElementById("liveCameraStage");
+    if (liveStageBefore) liveStageBefore.style.display = "none";
+    clearCameraOverlay();
+    const hasPreview = outputFrame && outputFrame.getAttribute("src") && outputFrame.style.display !== "none";
+    if (hasPreview) {
+        resultPlaceholder.style.display = "none";
+    } else {
+        resultPlaceholder.style.display = "block";
+        resultPlaceholder.textContent = "Đang phân tích và phát trực tiếp từng khung hình...";
+        outputFrame.style.display = "none";
+        outputFrame.src = "";
+    }
 
     // Keep input video paused until first frame arrives
     inputVideo.pause();
@@ -1705,7 +1811,7 @@ function stopAnalysis() {
 outPlayPauseBtn.addEventListener("click", (e) => {
     e.stopPropagation();
     if (!isAnalyzing && bufferedSteps.length === 0) {
-        startAnalysis();
+        if (!runBtn.disabled && currentVideoPath) startAnalysis();
         return;
     }
     if (isPaused) {
@@ -1717,7 +1823,7 @@ outPlayPauseBtn.addEventListener("click", (e) => {
 
 outputFrame.addEventListener("click", () => {
     if (!isAnalyzing && bufferedSteps.length === 0) {
-        startAnalysis();
+        if (!runBtn.disabled && currentVideoPath) startAnalysis();
         return;
     }
     if (isPaused) {
