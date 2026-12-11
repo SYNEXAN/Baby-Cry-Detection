@@ -13,6 +13,7 @@ Usage:
 import asyncio
 import base64
 from collections import deque
+from contextlib import asynccontextmanager
 import json
 import os
 import time
@@ -71,10 +72,21 @@ AUDIO_COOLDOWN_SEC = float(os.getenv("AUDIO_COOLDOWN_SEC", "3.0"))
 ADULT_CONFIRM_FRAMES = int(os.getenv("ADULT_CONFIRM_FRAMES", "3"))
 ALONE_GRACE_FRAMES = int(os.getenv("ALONE_GRACE_FRAMES", "3"))
 
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    # Preload ONNX Vision models & Audio client at server startup
+    # so the first analyze request does not stall waiting for model initialization
+    loop = asyncio.get_running_loop()
+    await loop.run_in_executor(None, get_vision_client)
+    await loop.run_in_executor(None, get_audio_client)
+    yield
+
+
 app = FastAPI(
     title="BabeCry Cloud API Backend",
     description="Lightweight Multi-Modal Infant Safety & Cry Analysis API (ONNX Vision + ByteTrack + Gemini Audio)",
     version="2.1.0",
+    lifespan=lifespan,
 )
 
 app.add_middleware(
@@ -498,13 +510,22 @@ async def stream_analysis(
             yield f"data: {json.dumps({'event': 'done'})}\n\n"
             return
 
-        # Kick off audio extraction in parallel right away (never blocks first vision batch)
-        audio_extract_fut = loop.run_in_executor(
-            None, lambda: extract_audio_from_video(str(clean_path), TARGET_SR)
-        )
+        # Defer ffmpeg audio extraction until right after Frame 1 is yielded
+        # so Frame 1 gets 100% CPU on Render Free (0.1 vCPU) and appears immediately
+        audio_extract_fut = None
+        audio_extract_started = False
         full_audio: Optional[np.ndarray] = None
         audio_extracted = False
         short_video_audio_triggered = False
+
+        def _start_audio_extraction():
+            nonlocal audio_extract_fut, audio_extract_started
+            if audio_extract_started:
+                return
+            audio_extract_started = True
+            audio_extract_fut = loop.run_in_executor(
+                None, lambda: extract_audio_from_video(str(clean_path), TARGET_SR)
+            )
 
         try:
             fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
@@ -585,7 +606,7 @@ async def stream_analysis(
 
             def _maybe_trigger_audio(cur_t: float):
                 nonlocal full_audio, audio_extracted, short_video_audio_triggered, last_audio_bucket
-                if not audio_extracted and audio_extract_fut.done():
+                if not audio_extracted and audio_extract_fut is not None and audio_extract_fut.done():
                     audio_extracted = True
                     try:
                         full_audio = audio_extract_fut.result()
@@ -642,8 +663,10 @@ async def stream_analysis(
                 batch_items, fut = pending_batches.popleft()
                 _maybe_trigger_audio(batch_items[0][1])
 
-                # Keep batch pipeline saturated while awaiting the oldest in-flight batch
-                _fill_pending_batches()
+                # For cloud HTTP APIs, pipeline next batch while waiting;
+                # for CPU ONNX, keep inference strictly sequential (no CPU contention or ByteTrack race)
+                if not is_onnx:
+                    _fill_pending_batches()
 
                 batch_results = await fut
                 _maybe_trigger_audio(batch_items[-1][1])
@@ -731,13 +754,18 @@ async def stream_analysis(
                         "probabilities": cry.get("probabilities", {}),
                     }
                     yield f"data: {json.dumps(payload)}\n\n"
+                    if sampled_count == 1:
+                        _start_audio_extraction()
                     await asyncio.sleep(0.005)
+
+                if is_onnx:
+                    _fill_pending_batches()
 
             if not await request.is_disconnected():
                 yield f"data: {json.dumps({'event': 'done'})}\n\n"
         finally:
             cap.release()
-            if not audio_extract_fut.done():
+            if audio_extract_fut is not None and not audio_extract_fut.done():
                 audio_extract_fut.cancel()
 
     return StreamingResponse(
