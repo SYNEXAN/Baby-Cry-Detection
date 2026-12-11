@@ -300,10 +300,9 @@ async def get_quota_status():
 @app.get("/api/examples")
 async def get_test_examples():
     candidate_files = [
-        "294613747-rivne-ukraine-june-12-2024-chi.mp4",
+        "yts4.mp4",
+        "mixkit.mp4",
         "280167556-female-teacher-checking-kids-d.mp4",
-        "050870650-preschool-children-are-early-c.mp4",
-        "sd_watermarked_preview.mp4",
         "fromYout10s.mp4",
     ]
     examples = []

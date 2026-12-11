@@ -136,19 +136,19 @@ let cameraLastAudioSentMs = 0;
 
 const DEFAULT_EXAMPLES = [
     {
+        filename: "yts4.mp4",
+        path: "VIDEO_TEST/yts4.mp4",
+        thumbnail_url: "thumbnails/yts4.jpg"
+    },
+    {
+        filename: "mixkit.mp4",
+        path: "VIDEO_TEST/mixkit.mp4",
+        thumbnail_url: "thumbnails/mixkit.jpg"
+    },
+    {
         filename: "280167556-female-teacher-checking-kids-d.mp4",
         path: "VIDEO_TEST/280167556-female-teacher-checking-kids-d.mp4",
         thumbnail_url: "thumbnails/280167556-female-teacher-checking-kids-d.jpg"
-    },
-    {
-        filename: "050870650-preschool-children-are-early-c.mp4",
-        path: "VIDEO_TEST/050870650-preschool-children-are-early-c.mp4",
-        thumbnail_url: "thumbnails/050870650-preschool-children-are-early-c.jpg"
-    },
-    {
-        filename: "sd_watermarked_preview.mp4",
-        path: "VIDEO_TEST/sd_watermarked_preview.mp4",
-        thumbnail_url: "thumbnails/sd_watermarked_preview.jpg"
     },
     {
         filename: "fromYout10s.mp4",
