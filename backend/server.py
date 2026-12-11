@@ -503,6 +503,9 @@ async def stream_analysis(
 
     async def sse_generator() -> AsyncGenerator[str, None]:
         loop = asyncio.get_running_loop()
+        # 2KB invisible SSE comment forces Render/Cloudflare proxies to disable response buffering
+        sse_flush_padding = ":" + (" " * 2048) + "\n\n"
+        yield sse_flush_padding
 
         cap = cv2.VideoCapture(str(clean_path))
         if not cap.isOpened():
@@ -550,6 +553,7 @@ async def stream_analysis(
             eof = False
             pending_batches = deque()
             first_batch_queued = False
+            first_frame_yielded = False
 
             def _read_next_sampled():
                 nonlocal frame_idx, prev_time_sec, eof
@@ -583,9 +587,9 @@ async def stream_analysis(
                     items.append(item)
                 return items
 
-            def _fill_pending_batches():
+            def _fill_pending_batches(max_in_flight: int = effective_concurrency):
                 nonlocal first_batch_queued
-                while not eof and len(pending_batches) < effective_concurrency:
+                while not eof and len(pending_batches) < max_in_flight:
                     # Send Frame 1 alone as a fast single-frame call so playback starts quickly,
                     # then use full VIDEO_BATCH_SIZE for subsequent batches to save Gemini quota.
                     batch_limit = 1 if not first_batch_queued else effective_batch_size
@@ -655,7 +659,8 @@ async def stream_analysis(
 
                     asyncio.create_task(_bg_stream_audio(audio_chunk))
 
-            _fill_pending_batches()
+            # Queue ONLY Frame 1 initially (no concurrent Batch 2 at t=0) so Frame 1 gets immediate priority
+            _fill_pending_batches(max_in_flight=1)
             while pending_batches:
                 if await request.is_disconnected():
                     for _, fut in pending_batches:
@@ -665,8 +670,9 @@ async def stream_analysis(
                 batch_items, fut = pending_batches.popleft()
                 _maybe_trigger_audio(batch_items[0][1])
 
-                # Keep batch pipeline saturated while awaiting the oldest in-flight batch
-                _fill_pending_batches()
+                # Only pipeline concurrent batches AFTER Frame 1 has already been yielded
+                if first_frame_yielded:
+                    _fill_pending_batches(max_in_flight=effective_concurrency)
 
                 batch_results = await fut
                 _maybe_trigger_audio(batch_items[-1][1])
@@ -755,8 +761,18 @@ async def stream_analysis(
                     }
                     yield f"data: {json.dumps(payload)}\n\n"
                     if sampled_count == 1:
+                        # Flush Frame 1 immediately past Render/Cloudflare proxy buffers,
+                        # then kick off audio extraction and concurrent Batch 2+ pipeline
+                        yield sse_flush_padding
+                        first_frame_yielded = True
                         _start_audio_extraction()
+                        _fill_pending_batches(max_in_flight=effective_concurrency)
                     await asyncio.sleep(0.005)
+
+                if not first_frame_yielded:
+                    first_frame_yielded = True
+                    _start_audio_extraction()
+                    _fill_pending_batches(max_in_flight=effective_concurrency)
 
             if not await request.is_disconnected():
                 yield f"data: {json.dumps({'event': 'done'})}\n\n"
@@ -769,8 +785,9 @@ async def stream_analysis(
         sse_generator(),
         media_type="text/event-stream",
         headers={
-            "Cache-Control": "no-cache",
+            "Cache-Control": "no-cache, no-transform",
             "Connection": "keep-alive",
+            "Content-Encoding": "identity",
             "X-Accel-Buffering": "no",
         },
     )
