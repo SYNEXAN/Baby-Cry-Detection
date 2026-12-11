@@ -272,6 +272,275 @@ dropzone.addEventListener("drop", (e) => {
     }
 });
 
+const CLIENT_COMPRESS_MIN_BYTES = 2.5 * 1024 * 1024; // Compress uploads larger than 2.5 MB
+const CLIENT_COMPRESS_MAX_AUDIO_FILE_BYTES = 55 * 1024 * 1024; // Avoid decoding huge >55MB files in JS RAM
+const CLIENT_COMPRESS_MAX_WIDTH = 384;
+const CLIENT_COMPRESS_FPS = 1.0;
+const CLIENT_COMPRESS_MAX_FRAMES = 180;
+
+function encodePcm16WavBlob(float32Samples, sampleRate = 16000) {
+    const numSamples = float32Samples.length;
+    const buffer = new ArrayBuffer(44 + numSamples * 2);
+    const view = new DataView(buffer);
+
+    const writeStr = (offset, str) => {
+        for (let i = 0; i < str.length; i++) {
+            view.setUint8(offset + i, str.charCodeAt(i));
+        }
+    };
+
+    writeStr(0, "RIFF");
+    view.setUint32(4, 36 + numSamples * 2, true);
+    writeStr(8, "WAVE");
+    writeStr(12, "fmt ");
+    view.setUint32(16, 16, true);
+    view.setUint16(20, 1, true); // PCM
+    view.setUint16(22, 1, true); // mono
+    view.setUint32(24, sampleRate, true);
+    view.setUint32(28, sampleRate * 2, true);
+    view.setUint16(32, 2, true);
+    view.setUint16(34, 16, true);
+    writeStr(36, "data");
+    view.setUint32(40, numSamples * 2, true);
+
+    let offset = 44;
+    for (let i = 0; i < numSamples; i++) {
+        const s = Math.max(-1, Math.min(1, float32Samples[i]));
+        view.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+        offset += 2;
+    }
+    return new Blob([buffer], { type: "audio/wav" });
+}
+
+async function extractCompactAudioWav(file, durationSec) {
+    if (file.size > CLIENT_COMPRESS_MAX_AUDIO_FILE_BYTES) {
+        return { ok: false, blob: null };
+    }
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) {
+        return { ok: false, blob: null };
+    }
+
+    let audioCtx = null;
+    try {
+        const arrayBuf = await file.arrayBuffer();
+        audioCtx = new AudioCtx();
+        const decoded = await audioCtx.decodeAudioData(arrayBuf.slice(0));
+        const numCh = decoded.numberOfChannels || 1;
+        const srcLen = decoded.length;
+        const srcSr = decoded.sampleRate || 44100;
+
+        // Mix down to mono
+        const mono = new Float32Array(srcLen);
+        for (let c = 0; c < numCh; c++) {
+            const chData = decoded.getChannelData(c);
+            const gain = 1 / numCh;
+            for (let i = 0; i < srcLen; i++) {
+                mono[i] += chData[i] * gain;
+            }
+        }
+
+        // Downsample to 16kHz mono
+        const pcm16k = downsampleTo16k(mono, srcSr);
+        if (!pcm16k || pcm16k.length < 4000) {
+            return { ok: true, blob: null };
+        }
+
+        // Skip uploading silent audio (saves bandwidth)
+        let sumSq = 0;
+        for (let i = 0; i < pcm16k.length; i += 4) {
+            sumSq += pcm16k[i] * pcm16k[i];
+        }
+        const rms = Math.sqrt(sumSq / Math.max(1, Math.ceil(pcm16k.length / 4)));
+        if (rms < 0.005) {
+            return { ok: true, blob: null };
+        }
+
+        // For short videos (<= 25s), keep the most active 12s clip (~380 KB max)
+        let finalPcm = pcm16k;
+        const maxClipSamples = (durationSec > 0 && durationSec <= 25) ? (16000 * 12) : (16000 * 60);
+        if (pcm16k.length > maxClipSamples) {
+            let bestStart = 0;
+            let bestEnergy = -1;
+            const step = 16000;
+            for (let start = 0; start <= pcm16k.length - maxClipSamples; start += step) {
+                let energy = 0;
+                for (let j = start; j < start + maxClipSamples; j += 16) {
+                    energy += pcm16k[j] * pcm16k[j];
+                }
+                if (energy > bestEnergy) {
+                    bestEnergy = energy;
+                    bestStart = start;
+                }
+            }
+            finalPcm = pcm16k.subarray(bestStart, bestStart + maxClipSamples);
+        }
+
+        return { ok: true, blob: encodePcm16WavBlob(finalPcm, 16000) };
+    } catch (err) {
+        // EncodingError commonly means video has no audio track (safe to continue without audio)
+        if (err && err.name === "EncodingError") {
+            return { ok: true, blob: null };
+        }
+        console.warn("Client audio decode skipped:", err);
+        return { ok: false, blob: null };
+    } finally {
+        if (audioCtx) {
+            try { await audioCtx.close(); } catch (_) {}
+        }
+    }
+}
+
+async function compressVideoToBundle(file, objectUrl, onProgress) {
+    if (file.size <= CLIENT_COMPRESS_MIN_BYTES) {
+        return null;
+    }
+
+    const tempVid = document.createElement("video");
+    tempVid.muted = true;
+    tempVid.playsInline = true;
+    tempVid.preload = "auto";
+    tempVid.src = objectUrl;
+
+    try {
+        await new Promise((resolve, reject) => {
+            const timer = setTimeout(() => reject(new Error("Metadata timeout")), 6000);
+            tempVid.onloadedmetadata = () => { clearTimeout(timer); resolve(); };
+            tempVid.onerror = () => { clearTimeout(timer); reject(new Error("Video decode unsupported")); };
+            tempVid.load();
+        });
+
+        const duration = tempVid.duration;
+        const vw = tempVid.videoWidth;
+        const vh = tempVid.videoHeight;
+        if (!Number.isFinite(duration) || duration <= 0.1 || vw <= 0 || vh <= 0) {
+            return null;
+        }
+
+        // Compute timestamps at 1.0 FPS (capped at max frames)
+        const targetCount = Math.min(CLIENT_COMPRESS_MAX_FRAMES, Math.max(1, Math.ceil(duration * CLIENT_COMPRESS_FPS)));
+        const stepSec = targetCount > 1 ? (duration / targetCount) : duration;
+        const timestamps = [];
+        for (let i = 0; i < targetCount; i++) {
+            const t = Math.min(Math.max(0.04, i * stepSec + 0.04), Math.max(0.04, duration - 0.05));
+            timestamps.push(Number(t.toFixed(2)));
+        }
+
+        const outW = Math.min(CLIENT_COMPRESS_MAX_WIDTH, vw);
+        const outH = Math.max(2, Math.round((vh / vw) * outW));
+        const canvas = document.createElement("canvas");
+        canvas.width = outW;
+        canvas.height = outH;
+        const ctx = canvas.getContext("2d");
+
+        const seekTo = (tSec) => new Promise((resolve, reject) => {
+            const timer = setTimeout(() => {
+                tempVid.onseeked = null;
+                reject(new Error("Seek timeout"));
+            }, 3000);
+            tempVid.onseeked = () => {
+                clearTimeout(timer);
+                tempVid.onseeked = null;
+                resolve();
+            };
+            tempVid.currentTime = tSec;
+        });
+
+        const frames = [];
+        let totalBytes = 0;
+        for (let i = 0; i < timestamps.length; i++) {
+            await seekTo(timestamps[i]);
+            ctx.drawImage(tempVid, 0, 0, outW, outH);
+            const blob = await new Promise((res) => canvas.toBlob(res, "image/jpeg", 0.55));
+            if (!blob) continue;
+            frames.push(blob);
+            totalBytes += blob.size;
+            if (typeof onProgress === "function") {
+                onProgress(Math.round(((i + 1) / timestamps.length) * 85));
+            }
+        }
+
+        if (frames.length === 0) {
+            return null;
+        }
+
+        if (typeof onProgress === "function") onProgress(90);
+        const audioRes = await extractCompactAudioWav(file, duration);
+        if (!audioRes.ok) {
+            // Preserve audio fidelity by falling back to direct upload when audio cannot be decoded in JS
+            return null;
+        }
+        if (audioRes.blob) {
+            totalBytes += audioRes.blob.size;
+        }
+        if (typeof onProgress === "function") onProgress(100);
+
+        // Only use compressed bundle if it significantly reduces upload size
+        if (totalBytes >= file.size * 0.75) {
+            return null;
+        }
+
+        return {
+            meta: {
+                duration_sec: Number(duration.toFixed(2)),
+                fps: Number((frames.length / Math.max(0.1, duration)).toFixed(3)),
+                timestamps: timestamps.slice(0, frames.length),
+                has_audio: Boolean(audioRes.blob),
+            },
+            frames,
+            audioBlob: audioRes.blob,
+            totalBytes,
+        };
+    } catch (err) {
+        console.warn("Client video compression skipped, falling back to direct upload:", err);
+        return null;
+    } finally {
+        tempVid.pause();
+        tempVid.removeAttribute("src");
+        tempVid.load();
+    }
+}
+
+function uploadCompressedBundleWithProgress(fileName, bundle, onProgress) {
+    return new Promise((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        const formData = new FormData();
+        formData.append("filename", fileName);
+        formData.append("meta", JSON.stringify(bundle.meta));
+        bundle.frames.forEach((blob, idx) => {
+            formData.append("frames", blob, `${String(idx).padStart(4, "0")}.jpg`);
+        });
+        if (bundle.audioBlob) {
+            formData.append("audio", bundle.audioBlob, "audio.wav");
+        }
+
+        xhr.open("POST", `${API_BASE_URL}/api/upload-compressed`, true);
+
+        xhr.upload.onprogress = (e) => {
+            if (e.lengthComputable && typeof onProgress === "function") {
+                const pct = Math.min(100, Math.round((e.loaded / e.total) * 100));
+                onProgress(pct, e.loaded, e.total);
+            }
+        };
+
+        xhr.onload = () => {
+            if (xhr.status >= 200 && xhr.status < 300) {
+                try {
+                    resolve(JSON.parse(xhr.responseText));
+                } catch (_) {
+                    reject(new Error("Phản hồi JSON từ server không hợp lệ."));
+                }
+            } else {
+                reject(new Error(`Lỗi HTTP ${xhr.status} khi tải lên gói video nén.`));
+            }
+        };
+
+        xhr.onerror = () => reject(new Error("Lỗi kết nối mạng khi tải lên video nén."));
+        xhr.onabort = () => reject(new Error("Đã huỷ tải lên video."));
+        xhr.send(formData);
+    });
+}
+
 function uploadFileWithProgress(file, onProgress) {
     return new Promise((resolve, reject) => {
         const xhr = new XMLHttpRequest();
@@ -333,27 +602,62 @@ async function handleUploadFile(file) {
     inputVideo.load();
     resetOutputs();
 
-    const totalMB = (file.size / (1024 * 1024)).toFixed(2);
+    const origMB = (file.size / (1024 * 1024)).toFixed(2);
     runBtn.disabled = true;
     statusBanner.className = "status-banner";
     statusBanner.style.backgroundColor = "#F1F5F9";
     statusBanner.style.color = "#475569";
-    statusBanner.textContent = `ĐANG TẢI LÊN: ${file.name} (0.00 / ${totalMB} MB — 0%)...`;
 
     try {
-        const data = await uploadFileWithProgress(file, (pct, loaded, total) => {
-            const loadedMB = (loaded / (1024 * 1024)).toFixed(2);
-            const totMB = (total / (1024 * 1024)).toFixed(2);
-            if (pct >= 100) {
-                statusBanner.textContent = `ĐANG LƯU TRÊN SERVER: ${file.name} (${totMB} MB — 100%)...`;
-            } else {
-                statusBanner.textContent = `ĐANG TẢI LÊN: ${file.name} (${loadedMB} / ${totMB} MB — ${pct}%)...`;
+        let compressedBundle = null;
+        if (file.size > CLIENT_COMPRESS_MIN_BYTES) {
+            statusBanner.textContent = `ĐANG NÉN VIDEO (384p) ĐỂ TẢI NHANH HƠN: ${file.name} (${origMB} MB — 0%)...`;
+            compressedBundle = await compressVideoToBundle(file, currentUploadedObjectUrl, (pct) => {
+                statusBanner.textContent = `ĐANG NÉN VIDEO (384p) ĐỂ TẢI NHANH HƠN: ${file.name} (${origMB} MB — ${pct}%)...`;
+            });
+        }
+
+        let data = null;
+        if (compressedBundle) {
+            const compMB = (compressedBundle.totalBytes / (1024 * 1024)).toFixed(2);
+            statusBanner.textContent = `ĐANG TẢI LÊN (${origMB} MB → ${compMB} MB): 0%...`;
+            try {
+                data = await uploadCompressedBundleWithProgress(file.name, compressedBundle, (pct, loaded, total) => {
+                    const loadedMB = (loaded / (1024 * 1024)).toFixed(2);
+                    const totMB = (total / (1024 * 1024)).toFixed(2);
+                    if (pct >= 100) {
+                        statusBanner.textContent = `ĐANG LƯU TRÊN SERVER (${origMB} MB → ${compMB} MB — 100%)...`;
+                    } else {
+                        statusBanner.textContent = `ĐANG TẢI LÊN (${origMB} MB → ${compMB} MB): ${loadedMB} / ${totMB} MB (${pct}%)...`;
+                    }
+                });
+            } catch (bundleErr) {
+                console.warn("Compressed upload failed, falling back to direct upload:", bundleErr);
+                compressedBundle = null;
             }
-        });
+        }
+
+        if (!data) {
+            statusBanner.textContent = `ĐANG TẢI LÊN: ${file.name} (0.00 / ${origMB} MB — 0%)...`;
+            data = await uploadFileWithProgress(file, (pct, loaded, total) => {
+                const loadedMB = (loaded / (1024 * 1024)).toFixed(2);
+                const totMB = (total / (1024 * 1024)).toFixed(2);
+                if (pct >= 100) {
+                    statusBanner.textContent = `ĐANG LƯU TRÊN SERVER: ${file.name} (${totMB} MB — 100%)...`;
+                } else {
+                    statusBanner.textContent = `ĐANG TẢI LÊN: ${file.name} (${loadedMB} / ${totMB} MB — ${pct}%)...`;
+                }
+            });
+        }
 
         currentVideoPath = data.path;
         runBtn.disabled = false;
-        statusBanner.textContent = `SẴN SÀNG: Đã tải lên thành công ${data.filename}. Vui lòng bấm "Phân Tích Video".`;
+        if (compressedBundle) {
+            const compMB = (compressedBundle.totalBytes / (1024 * 1024)).toFixed(2);
+            statusBanner.textContent = `SẴN SÀNG: Đã nén & tải lên ${data.filename} (${origMB} MB → ${compMB} MB). Bấm "Phân Tích Video".`;
+        } else {
+            statusBanner.textContent = `SẴN SÀNG: Đã tải lên thành công ${data.filename}. Vui lòng bấm "Phân Tích Video".`;
+        }
         return true;
     } catch (err) {
         console.error("Upload failed:", err);

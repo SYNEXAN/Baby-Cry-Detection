@@ -16,7 +16,9 @@ from collections import deque
 from contextlib import asynccontextmanager
 import json
 import os
+import shutil
 import time
+import wave
 from pathlib import Path
 from typing import AsyncGenerator, List, Optional
 
@@ -358,6 +360,130 @@ async def upload_video(file: UploadFile = File(...)):
     })
 
 
+def _load_wav_float32(wav_path: Path) -> Optional[np.ndarray]:
+    """Read a 16-bit mono PCM WAV file into float32 [-1.0, 1.0] without spawning ffmpeg."""
+    if not wav_path.is_file():
+        return None
+    try:
+        with wave.open(str(wav_path), "rb") as wf:
+            n_frames = wf.getnframes()
+            if n_frames <= 0:
+                return None
+            channels = wf.getnchannels()
+            sampwidth = wf.getsampwidth()
+            raw = wf.readframes(n_frames)
+        if sampwidth == 2:
+            arr = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+        elif sampwidth == 1:
+            arr = (np.frombuffer(raw, dtype=np.uint8).astype(np.float32) - 128.0) / 128.0
+        else:
+            return None
+        if channels > 1:
+            arr = arr.reshape(-1, channels).mean(axis=1)
+        return arr if arr.size > 0 else None
+    except Exception:
+        return None
+
+
+def _prune_old_bundles(max_keep: int = 8) -> None:
+    try:
+        bundles = sorted(
+            [p for p in TEMP_UPLOADS.iterdir() if p.is_dir() and p.name.endswith(".bundle")],
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        for old in bundles[max_keep:]:
+            shutil.rmtree(old, ignore_errors=True)
+    except Exception:
+        pass
+
+
+@app.post("/api/upload-compressed")
+async def upload_compressed_bundle(
+    filename: str = Form("video.mp4"),
+    meta: str = Form(...),
+    frames: List[UploadFile] = File(...),
+    audio: Optional[UploadFile] = File(None),
+):
+    """Receive lightweight client-compressed 384px JPEG frames + 16kHz mono WAV bundle."""
+    if not frames:
+        raise HTTPException(status_code=400, detail="Khong co khung hinh nao trong goi nen.")
+
+    try:
+        meta_obj = json.loads(meta)
+    except Exception:
+        raise HTTPException(status_code=400, detail="Du lieu meta JSON khong hop le.")
+
+    safe_name = os.path.basename(filename).replace(" ", "_")
+    stem = Path(safe_name).stem or "video"
+    bundle_name = f"{stem}_{int(time.time() * 1000)}.bundle"
+    bundle_dir = TEMP_UPLOADS / bundle_name
+    frames_dir = bundle_dir / "frames"
+    frames_dir.mkdir(parents=True, exist_ok=True)
+
+    total_bytes = 0
+    saved_frames: List[str] = []
+    try:
+        for idx, up_frame in enumerate(frames):
+            data = await up_frame.read()
+            await up_frame.close()
+            if not data:
+                continue
+            fname = f"{idx:04d}.jpg"
+            with open(frames_dir / fname, "wb") as f:
+                f.write(data)
+            saved_frames.append(fname)
+            total_bytes += len(data)
+
+        has_audio = False
+        if audio is not None:
+            audio_bytes = await audio.read()
+            await audio.close()
+            if audio_bytes:
+                with open(bundle_dir / "audio.wav", "wb") as af:
+                    af.write(audio_bytes)
+                total_bytes += len(audio_bytes)
+                has_audio = True
+
+        if not saved_frames:
+            shutil.rmtree(bundle_dir, ignore_errors=True)
+            raise HTTPException(status_code=400, detail="Khong luu duoc khung hinh nao.")
+
+        timestamps = meta_obj.get("timestamps") or []
+        if len(timestamps) < len(saved_frames):
+            fps_val = float(meta_obj.get("fps") or 1.0)
+            timestamps = [round(i / max(0.2, fps_val), 2) for i in range(len(saved_frames))]
+        else:
+            timestamps = [float(t) for t in timestamps[:len(saved_frames)]]
+
+        bundle_meta = {
+            "filename": safe_name,
+            "duration_sec": float(meta_obj.get("duration_sec") or (timestamps[-1] if timestamps else 0.0)),
+            "fps": float(meta_obj.get("fps") or 1.0),
+            "frame_files": saved_frames,
+            "timestamps": timestamps,
+            "has_audio": has_audio,
+        }
+        with open(bundle_dir / "meta.json", "w", encoding="utf-8") as mf:
+            json.dump(bundle_meta, mf)
+
+        _prune_old_bundles(max_keep=8)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        shutil.rmtree(bundle_dir, ignore_errors=True)
+        raise HTTPException(status_code=500, detail=f"Loi luu goi video nen: {exc}")
+
+    return JSONResponse(content={
+        "status": "success",
+        "filename": safe_name,
+        "path": f"temp_uploads/{bundle_name}",
+        "size_mb": round(total_bytes / (1024 * 1024), 2),
+        "compressed": True,
+        "frame_count": len(saved_frames),
+    })
+
+
 @app.get("/api/video")
 async def serve_video(path: str = Query(...)):
     clean_path = _resolve_media_path(path)
@@ -508,13 +634,23 @@ async def stream_analysis(
         sse_flush_padding = ":" + (" " * 2048) + "\n\n"
         yield sse_flush_padding
 
-        cap = cv2.VideoCapture(str(clean_path))
-        if not cap.isOpened():
-            yield f"data: {json.dumps({'event': 'done'})}\n\n"
-            return
+        is_bundle = clean_path.is_dir() and (clean_path / "meta.json").is_file()
+        bundle_meta = None
+        cap = None
+        if is_bundle:
+            try:
+                with open(clean_path / "meta.json", "r", encoding="utf-8") as mf:
+                    bundle_meta = json.load(mf)
+            except Exception:
+                yield f"data: {json.dumps({'event': 'done'})}\n\n"
+                return
+        else:
+            cap = cv2.VideoCapture(str(clean_path))
+            if not cap.isOpened():
+                yield f"data: {json.dumps({'event': 'done'})}\n\n"
+                return
 
-        # Defer ffmpeg audio extraction until right after Frame 1 is yielded
-        # so Frame 1 gets 100% CPU on Render Free (0.1 vCPU) and appears immediately
+        # Defer audio extraction until right after Batch 1 is yielded
         audio_extract_fut = None
         audio_extract_started = False
         full_audio: Optional[np.ndarray] = None
@@ -526,18 +662,33 @@ async def stream_analysis(
             if audio_extract_started:
                 return
             audio_extract_started = True
-            audio_extract_fut = loop.run_in_executor(
-                None, lambda: extract_audio_from_video(str(clean_path), TARGET_SR)
-            )
+            if is_bundle:
+                audio_extract_fut = loop.run_in_executor(
+                    None, lambda: _load_wav_float32(clean_path / "audio.wav")
+                )
+            else:
+                audio_extract_fut = loop.run_in_executor(
+                    None, lambda: extract_audio_from_video(str(clean_path), TARGET_SR)
+                )
 
         try:
-            fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
-            total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
-            video_duration_sec = (total_frames / fps) if total_frames > 0 else 0.0
-            effective_fps = CLOUD_VIDEO_FPS
+            if is_bundle:
+                bundle_frames = bundle_meta.get("frame_files", [])
+                bundle_timestamps = bundle_meta.get("timestamps", [])
+                fps = float(bundle_meta.get("fps") or 1.0)
+                total_frames = len(bundle_frames)
+                video_duration_sec = float(bundle_meta.get("duration_sec") or 0.0)
+                frame_step = 1
+            else:
+                bundle_frames = []
+                bundle_timestamps = []
+                fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
+                total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+                video_duration_sec = (total_frames / fps) if total_frames > 0 else 0.0
+                frame_step = max(1, int(round(fps / max(0.2, CLOUD_VIDEO_FPS))))
+
             effective_batch_size = VIDEO_BATCH_SIZE
             effective_concurrency = VIDEO_CONCURRENCY
-            frame_step = max(1, int(round(fps / max(0.2, effective_fps))))
             is_short_video = video_duration_sec > 0 and video_duration_sec <= AUDIO_SINGLE_SHOT_MAX_SEC
 
             tracker = AloneStateTracker()
@@ -558,6 +709,21 @@ async def stream_analysis(
 
             def _read_next_sampled():
                 nonlocal frame_idx, prev_time_sec, eof
+                if is_bundle:
+                    while frame_idx < len(bundle_frames):
+                        idx = frame_idx
+                        frame_idx += 1
+                        img_path = clean_path / "frames" / bundle_frames[idx]
+                        f_bgr = cv2.imread(str(img_path))
+                        if f_bgr is None:
+                            continue
+                        cur_t = float(bundle_timestamps[idx]) if idx < len(bundle_timestamps) else (idx / max(0.2, fps))
+                        dt = max(0.0, cur_t - prev_time_sec)
+                        prev_time_sec = cur_t
+                        return (idx + 1, cur_t, dt, f_bgr)
+                    eof = True
+                    return None
+
                 while True:
                     # Use fast cap.grab() for skipped frames; decode BGR only on sampled frames
                     if not cap.grab():
@@ -775,7 +941,8 @@ async def stream_analysis(
             if not await request.is_disconnected():
                 yield f"data: {json.dumps({'event': 'done'})}\n\n"
         finally:
-            cap.release()
+            if cap is not None:
+                cap.release()
             if audio_extract_fut is not None and not audio_extract_fut.done():
                 audio_extract_fut.cancel()
 
