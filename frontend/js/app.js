@@ -798,6 +798,7 @@ function resetOutputs() {
     bufferedSteps = [];
     currentPlayIdx = 0;
     isPlaybackStarted = false;
+    isAutoBuffering = false;
     isPaused = true;
     if (playbackInterval) {
         clearInterval(playbackInterval);
@@ -823,6 +824,10 @@ function resetOutputs() {
 let bufferedSteps = [];
 let playbackInterval = null;
 let currentPlayIdx = 0;
+let isAutoBuffering = false;
+const INITIAL_PREBUFFER_STEPS = 2;
+const BUFFER_PAUSE_AHEAD_SEC = 0.45;
+const BUFFER_RESUME_AHEAD_SEC = 1.4;
 let isPlaybackStarted = false;
 let isPaused = false;
 let isUserDraggingSeekBar = false;
@@ -943,12 +948,17 @@ function startAnalysis() {
             const data = JSON.parse(event.data);
 
             if (data.event === "done") {
-                if (!isPlaybackStarted) {
-                    startPlayback();
-                }
                 if (eventSource) {
                     eventSource.close();
                     eventSource = null;
+                }
+                if (!isPlaybackStarted && bufferedSteps.length > 0) {
+                    isVideoOverlayMode = Array.isArray(bufferedSteps[0].boxes) && !bufferedSteps[0].frame_b64;
+                    startPlayback();
+                } else if (isAutoBuffering && !isPaused) {
+                    isAutoBuffering = false;
+                    const lv = document.getElementById("liveOutputVideo");
+                    if (lv && !lv.ended) lv.play().catch(() => {});
                 }
                 if (outputControls && !isVideoOverlayMode) {
                     outSeekbar.max = Math.max(1, bufferedSteps.length - 1);
@@ -960,9 +970,21 @@ function startAnalysis() {
                 bufferedSteps.push(data);
                 if (!isPlaybackStarted) {
                     isVideoOverlayMode = Array.isArray(data.boxes) && !data.frame_b64;
-                    startPlayback();
-                } else if (!isVideoOverlayMode) {
-                    outSeekbar.max = Math.max(1, bufferedSteps.length - 1);
+                    // Wait for Batch 1 (2 steps = ~2s runway) before starting playback so Batch 2 arrives in time
+                    if (bufferedSteps.length >= INITIAL_PREBUFFER_STEPS) {
+                        startPlayback();
+                    }
+                } else {
+                    if (!isVideoOverlayMode) {
+                        outSeekbar.max = Math.max(1, bufferedSteps.length - 1);
+                    } else if (isAutoBuffering && !isPaused) {
+                        const lv = document.getElementById("liveOutputVideo");
+                        const latestT = data.current_time_sec || 0;
+                        if (lv && latestT >= (lv.currentTime || 0) + BUFFER_RESUME_AHEAD_SEC) {
+                            isAutoBuffering = false;
+                            if (!lv.ended) lv.play().catch(() => {});
+                        }
+                    }
                 }
             }
         } catch (err) {
@@ -977,24 +999,79 @@ function startAnalysis() {
             eventSource = null;
         }
         if (!isPlaybackStarted && bufferedSteps.length > 0) {
+            isVideoOverlayMode = Array.isArray(bufferedSteps[0].boxes) && !bufferedSteps[0].frame_b64;
             startPlayback();
+        } else if (isAutoBuffering && !isPaused) {
+            isAutoBuffering = false;
+            const lv = document.getElementById("liveOutputVideo");
+            if (lv && !lv.ended) lv.play().catch(() => {});
         }
     };
 }
 
-// 6. Playback from Buffer (30 FPS Canvas Overlay or Base64 Fallback)
+// 6. Playback from Buffer (60 FPS Interpolated Canvas Overlay or Base64 Fallback)
 function findStepIndexForTime(timeSec) {
     if (bufferedSteps.length === 0) return -1;
     let bestIdx = 0;
     for (let i = 0; i < bufferedSteps.length; i++) {
         const t = bufferedSteps[i].current_time_sec || 0;
-        if (t <= timeSec + 0.35) {
+        if (t <= timeSec + 0.15) {
             bestIdx = i;
         } else {
             break;
         }
     }
     return bestIdx;
+}
+
+function interpolateStepBoxes(stepA, stepB, timeSec) {
+    const boxesA = stepA.boxes || [];
+    if (!stepB) return boxesA;
+    const tA = stepA.current_time_sec || 0;
+    const tB = stepB.current_time_sec || 0;
+    const span = tB - tA;
+    if (span <= 0.05 || span > 2.5 || timeSec <= tA) return boxesA;
+    const alpha = Math.max(0, Math.min(1, (timeSec - tA) / span));
+    const boxesB = stepB.boxes || [];
+    if (boxesA.length === 0) return alpha > 0.65 ? boxesB : [];
+    if (boxesB.length === 0) return alpha < 0.65 ? boxesA : [];
+
+    const usedB = new Set();
+    const out = [];
+    for (const a of boxesA) {
+        const acx = (a.x1 + a.x2) * 0.5;
+        const acy = (a.y1 + a.y2) * 0.5;
+        let bestIdx = -1;
+        let bestDist = 0.28;
+        for (let j = 0; j < boxesB.length; j++) {
+            if (usedB.has(j) || boxesB[j].role !== a.role) continue;
+            const b = boxesB[j];
+            const dist = Math.hypot((b.x1 + b.x2) * 0.5 - acx, (b.y1 + b.y2) * 0.5 - acy);
+            if (dist < bestDist) {
+                bestDist = dist;
+                bestIdx = j;
+            }
+        }
+        if (bestIdx >= 0) {
+            usedB.add(bestIdx);
+            const b = boxesB[bestIdx];
+            out.push({
+                ...a,
+                x1: a.x1 + (b.x1 - a.x1) * alpha,
+                y1: a.y1 + (b.y1 - a.y1) * alpha,
+                x2: a.x2 + (b.x2 - a.x2) * alpha,
+                y2: a.y2 + (b.y2 - a.y2) * alpha,
+            });
+        } else if (alpha < 0.7) {
+            out.push(a);
+        }
+    }
+    if (alpha > 0.55) {
+        for (let j = 0; j < boxesB.length; j++) {
+            if (!usedB.has(j)) out.push(boxesB[j]);
+        }
+    }
+    return out;
 }
 
 function renderStepMetadata(data) {
@@ -1021,11 +1098,33 @@ function runVideoOverlayTick() {
         ? liveVid.duration
         : ((inputVideo && Number.isFinite(inputVideo.duration)) ? inputVideo.duration : 0);
 
+    // Adaptive sync: if live SSE is still analyzing and video approaches the edge of analyzed frames,
+    // briefly pause video so boxes NEVER fall behind playback, then auto-resume once more steps arrive.
+    if (eventSource && bufferedSteps.length > 0 && !isPaused) {
+        const latestAnalyzedTime = bufferedSteps[bufferedSteps.length - 1].current_time_sec || 0;
+        if (!isAutoBuffering && curTime > latestAnalyzedTime + BUFFER_PAUSE_AHEAD_SEC && !liveVid.ended) {
+            isAutoBuffering = true;
+            if (!liveVid.paused) liveVid.pause();
+            statusBanner.className = "status-banner active";
+            statusBanner.style.backgroundColor = "#2563EB";
+            statusBanner.style.color = "#FFFFFF";
+            statusBanner.innerHTML = `
+                <div class="banner-title">[ĐỒNG BỘ] Đang chờ khung hình AI tiếp theo...</div>
+                <div class="banner-desc">Đã phân tích tới ${formatTime(latestAnalyzedTime)} — tự động phát tiếp ngay khi batch mới về.</div>
+            `;
+        } else if (isAutoBuffering && latestAnalyzedTime >= curTime + BUFFER_RESUME_AHEAD_SEC) {
+            isAutoBuffering = false;
+            lastOverlayStepIdx = -1;
+            if (!liveVid.ended) liveVid.play().catch(() => {});
+        }
+    }
+
     const idx = findStepIndexForTime(curTime);
     if (idx >= 0) {
         const step = bufferedSteps[idx];
-        drawCameraOverlayBoxes(step.boxes || []);
-        if (idx !== lastOverlayStepIdx) {
+        const nextStep = (idx + 1 < bufferedSteps.length) ? bufferedSteps[idx + 1] : null;
+        drawCameraOverlayBoxes(interpolateStepBoxes(step, nextStep, curTime));
+        if (!isAutoBuffering && idx !== lastOverlayStepIdx) {
             lastOverlayStepIdx = idx;
             renderStepMetadata(step);
         }
@@ -1081,6 +1180,7 @@ function startPlayback() {
 function resumePlayback() {
     if (bufferedSteps.length === 0) return;
     isPaused = false;
+    isAutoBuffering = false;
     if (playbackInterval) {
         clearInterval(playbackInterval);
         playbackInterval = null;
@@ -1147,6 +1247,7 @@ function resumePlayback() {
 
 function pausePlayback() {
     isPaused = true;
+    isAutoBuffering = false;
     stopOutputAudio(false);
     stopVideoOverlayLoop();
     if (isVideoOverlayMode) {

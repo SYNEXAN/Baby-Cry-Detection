@@ -100,7 +100,7 @@ Baby-Cry-Detection/
 | `GEMINI_MODEL` | `gemini-3.5-flash-lite` | Model Gemini mặc định (có auto-fallback nếu dính quota) |
 | `GEMINI_VISION_MAX_SIDE` | `384` | Kích thước cạnh dài tối đa (px) khi gửi ảnh Vision |
 | `GEMINI_VISION_JPEG_QUALITY` | `55` | Chất lượng nén JPEG khi gửi ảnh Vision |
-| `CLOUD_VIDEO_FPS` | `1.5` | Số khung hình/giây trích xuất khi phân tích video |
+| `CLOUD_VIDEO_FPS` | `1.0` | Số khung hình/giây trích xuất khi phân tích video (nội suy mượt 60 FPS trên frontend) |
 | `VIDEO_BATCH_SIZE` | `4` | Số khung hình gộp trong 1 batch gọi Gemini Vision (sau frame 1) |
 | `VIDEO_CONCURRENCY` | `2` | Số batch Vision xử lý song song |
 | `AUDIO_WINDOW_SEC` | `2.5` | Độ dài cửa sổ audio (giây) cho video dài / camera |

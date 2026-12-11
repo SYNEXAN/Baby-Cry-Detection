@@ -63,9 +63,10 @@ TEMP_UPLOADS.mkdir(parents=True, exist_ok=True)
 CONF_THRESH = float(os.getenv("CONF_THRESH", "0.55"))
 IOU_THRESH = float(os.getenv("IOU_THRESH", "0.45"))
 MAX_FRAME_WIDTH = int(os.getenv("MAX_FRAME_WIDTH", "384"))
-CLOUD_VIDEO_FPS = float(os.getenv("CLOUD_VIDEO_FPS", "1.5"))
+CLOUD_VIDEO_FPS = float(os.getenv("CLOUD_VIDEO_FPS", "1.0"))
 VIDEO_BATCH_SIZE = max(1, min(6, int(os.getenv("VIDEO_BATCH_SIZE", "4"))))
 VIDEO_CONCURRENCY = max(1, min(4, int(os.getenv("VIDEO_CONCURRENCY", "2"))))
+FIRST_BATCH_SIZE = max(1, min(VIDEO_BATCH_SIZE, int(os.getenv("FIRST_BATCH_SIZE", "2"))))
 AUDIO_WINDOW_SEC = float(os.getenv("AUDIO_WINDOW_SEC", "2.5"))
 AUDIO_SINGLE_SHOT_MAX_SEC = float(os.getenv("AUDIO_SINGLE_SHOT_MAX_SEC", "25.0"))
 AUDIO_COOLDOWN_SEC = float(os.getenv("AUDIO_COOLDOWN_SEC", "3.0"))
@@ -590,9 +591,9 @@ async def stream_analysis(
             def _fill_pending_batches(max_in_flight: int = effective_concurrency):
                 nonlocal first_batch_queued
                 while not eof and len(pending_batches) < max_in_flight:
-                    # Send Frame 1 alone as a fast single-frame call so playback starts quickly,
-                    # then use full VIDEO_BATCH_SIZE for subsequent batches to save Gemini quota.
-                    batch_limit = 1 if not first_batch_queued else effective_batch_size
+                    # Send Batch 1 with FIRST_BATCH_SIZE (default 2 frames = ~2s buffer) for fast startup,
+                    # then use full VIDEO_BATCH_SIZE (4 frames = ~4s) for all subsequent batches.
+                    batch_limit = FIRST_BATCH_SIZE if not first_batch_queued else effective_batch_size
                     batch_items = _read_next_batch(batch_limit)
                     if not batch_items:
                         break
@@ -659,8 +660,12 @@ async def stream_analysis(
 
                     asyncio.create_task(_bg_stream_audio(audio_chunk))
 
-            # Queue ONLY Frame 1 initially (no concurrent Batch 2 at t=0) so Frame 1 gets immediate priority
+            # Queue Batch 1 (2 frames = first 2s), stagger 200ms, then queue Batch 2 (4 frames) in parallel
+            # so Batch 2 arrives right behind Batch 1 while the user watches the first 2 seconds.
             _fill_pending_batches(max_in_flight=1)
+            if effective_concurrency > 1 and not eof:
+                await asyncio.sleep(0.2)
+                _fill_pending_batches(max_in_flight=effective_concurrency)
             while pending_batches:
                 if await request.is_disconnected():
                     for _, fut in pending_batches:
@@ -670,9 +675,8 @@ async def stream_analysis(
                 batch_items, fut = pending_batches.popleft()
                 _maybe_trigger_audio(batch_items[0][1])
 
-                # Only pipeline concurrent batches AFTER Frame 1 has already been yielded
-                if first_frame_yielded:
-                    _fill_pending_batches(max_in_flight=effective_concurrency)
+                # Keep pipeline saturated with subsequent batches
+                _fill_pending_batches(max_in_flight=effective_concurrency)
 
                 batch_results = await fut
                 _maybe_trigger_audio(batch_items[-1][1])
@@ -760,19 +764,13 @@ async def stream_analysis(
                         "probabilities": cry.get("probabilities", {}),
                     }
                     yield f"data: {json.dumps(payload)}\n\n"
-                    if sampled_count == 1:
-                        # Flush Frame 1 immediately past Render/Cloudflare proxy buffers,
-                        # then kick off audio extraction and concurrent Batch 2+ pipeline
-                        yield sse_flush_padding
-                        first_frame_yielded = True
-                        _start_audio_extraction()
-                        _fill_pending_batches(max_in_flight=effective_concurrency)
                     await asyncio.sleep(0.005)
 
                 if not first_frame_yielded:
+                    # Flush Batch 1 immediately past Render/Cloudflare proxy buffers and start audio extraction
+                    yield sse_flush_padding
                     first_frame_yielded = True
                     _start_audio_extraction()
-                    _fill_pending_batches(max_in_flight=effective_concurrency)
 
             if not await request.is_disconnected():
                 yield f"data: {json.dumps({'event': 'done'})}\n\n"

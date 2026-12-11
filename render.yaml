@@ -22,7 +22,7 @@ services:
       - key: GEMINI_VISION_BATCH_TIMEOUT_MS
         value: "16000"
       - key: CLOUD_VIDEO_FPS
-        value: "1.5"
+        value: "1.0"
       - key: VIDEO_BATCH_SIZE
         value: "4"
       - key: VIDEO_CONCURRENCY
