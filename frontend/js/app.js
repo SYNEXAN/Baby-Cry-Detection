@@ -331,6 +331,11 @@ function selectExample(path, cardElement, thumbnailUrl) {
     inputVideo.load();
 
     resetOutputs();
+    const displayName = path.split("/").pop() || path;
+    statusBanner.className = "status-banner";
+    statusBanner.style.backgroundColor = "#F1F5F9";
+    statusBanner.style.color = "#475569";
+    statusBanner.textContent = `SẴN SÀNG: Đã chọn video ${displayName}. Vui lòng bấm "Phân Tích Video".`;
     if (thumbnailUrl) {
         showOutputPreviewImage(thumbnailUrl);
     } else {
@@ -813,6 +818,12 @@ let lastDrawnOverlayBoxes = [];
 
 function clearCameraOverlay() {
     lastDrawnOverlayBoxes = [];
+    cameraDisplayedBoxes = [];
+    cameraTargetBoxes = [];
+    if (cameraBoxAnimRaf) {
+        cancelAnimationFrame(cameraBoxAnimRaf);
+        cameraBoxAnimRaf = null;
+    }
     const canvas = document.getElementById("cameraOverlayCanvas");
     if (canvas) {
         const ctx = canvas.getContext("2d");
@@ -942,6 +953,9 @@ function stopCameraStream() {
     if (liveVid) liveVid.srcObject = null;
     if (liveStage) liveStage.style.display = "none";
     clearCameraOverlay();
+    if (visionStatus) visionStatus.textContent = "-";
+    if (audioStatus) audioStatus.textContent = "-";
+    if (causeStatus) causeStatus.textContent = "-";
 
     if (cameraStream) {
         cameraStream.getTracks().forEach(track => track.stop());
@@ -1188,6 +1202,9 @@ async function startCamera() {
         const liveStage = document.getElementById("liveCameraStage");
         const liveVid = document.getElementById("liveOutputVideo");
         if (liveStage && liveVid) {
+            clearCameraOverlay();
+            liveVid.pause();
+            liveVid.removeAttribute("src");
             liveVid.autoplay = true;
             liveVid.muted = true;
             liveVid.srcObject = cameraStream;
@@ -1263,6 +1280,7 @@ function stopVideoOverlayLoop() {
 function resetOutputs() {
     stopOutputAudio(true);
     stopVideoOverlayLoop();
+    clearCameraOverlay();
     isVideoOverlayMode = false;
     lastOverlayStepIdx = -1;
     outputFrame.style.display = "none";
@@ -1276,11 +1294,16 @@ function resetOutputs() {
             liveVid.load();
         }
         liveStage.style.display = "none";
-        clearCameraOverlay();
     }
     resultPlaceholder.style.display = "block";
     resultPlaceholder.textContent = 'Chưa có khung hình nhận diện. Vui lòng chọn video và bấm "Phân Tích Video".';
 
+    if (statusBanner) {
+        statusBanner.className = "status-banner";
+        statusBanner.style.backgroundColor = "#F1F5F9";
+        statusBanner.style.color = "#475569";
+        statusBanner.textContent = "TRẠNG THÁI: Vui lòng chọn video mẫu bên dưới hoặc tải lên video để phân tích.";
+    }
     visionStatus.textContent = "-";
     audioStatus.textContent = "-";
     causeStatus.textContent = "-";
