@@ -136,7 +136,7 @@ class CloudVisionDetector:
         self.gemini_model = os.getenv("GEMINI_VISION_MODEL", os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")).strip()
         self.gemini_max_side = int(os.getenv("GEMINI_VISION_MAX_SIDE", "384"))
         self.gemini_jpeg_quality = max(35, min(85, int(os.getenv("GEMINI_VISION_JPEG_QUALITY", "55"))))
-        self.single_timeout_ms = int(os.getenv("GEMINI_VISION_TIMEOUT_MS", "10000"))
+        self.single_timeout_ms = int(os.getenv("GEMINI_VISION_TIMEOUT_MS", "6000"))
         self.batch_timeout_ms = int(os.getenv("GEMINI_VISION_BATCH_TIMEOUT_MS", "16000"))
 
         raw_models = os.getenv(

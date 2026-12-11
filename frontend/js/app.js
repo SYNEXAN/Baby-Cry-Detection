@@ -133,6 +133,12 @@ let cameraPcmFilled = 0;
 let cameraSessionId = "cam_init";
 let cameraLastFrameMs = 0;
 let cameraLastAudioSentMs = 0;
+let cameraFrameCount = 0;
+let cameraDisplayedBoxes = [];
+let cameraTargetBoxes = [];
+let cameraBoxAnimRaf = null;
+let cameraBoxAnimStartMs = 0;
+const CAMERA_BOX_LERP_MS = 220;
 
 const DEFAULT_EXAMPLES = [
     {
@@ -503,6 +509,13 @@ function stopCameraStream() {
     }
     cameraPcmFilled = 0;
     cameraLastFrameMs = 0;
+    cameraFrameCount = 0;
+    cameraDisplayedBoxes = [];
+    cameraTargetBoxes = [];
+    if (cameraBoxAnimRaf) {
+        cancelAnimationFrame(cameraBoxAnimRaf);
+        cameraBoxAnimRaf = null;
+    }
 
     const liveStage = document.getElementById("liveCameraStage");
     const liveVid = document.getElementById("liveOutputVideo");
@@ -522,35 +535,81 @@ function stopCameraStream() {
     resetCameraButton();
 }
 
+function computeCameraAudioRms() {
+    if (cameraPcmFilled < 1600) return 0;
+    let sumSq = 0;
+    for (let i = 0; i < cameraPcmFilled; i++) {
+        const v = cameraPcmRing[i];
+        sumSq += v * v;
+    }
+    return Math.sqrt(sumSq / cameraPcmFilled);
+}
+
+function animateCameraOverlayTo(newBoxes) {
+    const prevBoxes = cameraDisplayedBoxes.length > 0 ? cameraDisplayedBoxes : newBoxes;
+    cameraTargetBoxes = newBoxes || [];
+    cameraBoxAnimStartMs = performance.now();
+    if (cameraBoxAnimRaf) {
+        cancelAnimationFrame(cameraBoxAnimRaf);
+        cameraBoxAnimRaf = null;
+    }
+
+    const tick = (now) => {
+        if (!isCameraActive) return;
+        const alpha = Math.min(1, (now - cameraBoxAnimStartMs) / CAMERA_BOX_LERP_MS);
+        const blended = interpolateStepBoxes(
+            { current_time_sec: 0, boxes: prevBoxes },
+            { current_time_sec: 1, boxes: cameraTargetBoxes },
+            alpha
+        );
+        cameraDisplayedBoxes = blended;
+        drawCameraOverlayBoxes(blended);
+        if (alpha < 1) {
+            cameraBoxAnimRaf = requestAnimationFrame(tick);
+        } else {
+            cameraDisplayedBoxes = cameraTargetBoxes;
+            cameraBoxAnimRaf = null;
+        }
+    };
+    cameraBoxAnimRaf = requestAnimationFrame(tick);
+}
+
 async function runCameraRealtimeLoop() {
     if (!isCameraActive || !cameraStream) return;
     let frameHadError = false;
+    const reqStartMs = Date.now();
 
     try {
         if (inputVideo.readyState >= 2 && inputVideo.videoWidth > 0) {
             if (!cameraCanvas) {
                 cameraCanvas = document.createElement("canvas");
             }
-            const maxW = 480;
+            // Match backend 320-384px vision size on client to cut upload size by ~4x (~8KB JPEG)
+            const maxW = 320;
             const scale = inputVideo.videoWidth > maxW ? (maxW / inputVideo.videoWidth) : 1;
             cameraCanvas.width = Math.round(inputVideo.videoWidth * scale);
             cameraCanvas.height = Math.round(inputVideo.videoHeight * scale);
             const ctx = cameraCanvas.getContext("2d");
             ctx.drawImage(inputVideo, 0, 0, cameraCanvas.width, cameraCanvas.height);
 
-            const blob = await new Promise(res => cameraCanvas.toBlob(res, "image/jpeg", 0.65));
+            const blob = await new Promise(res => cameraCanvas.toBlob(res, "image/jpeg", 0.55));
             if (blob && isCameraActive) {
                 const formData = new FormData();
                 formData.append("frame", blob, "frame.jpg");
                 const nowMs = Date.now();
-                if (nowMs - cameraLastAudioSentMs >= 1000) {
-                    const audioB64 = getCameraAudioBase64();
-                    if (audioB64) {
-                        formData.append("audio_b64", audioB64);
+                // Skip audio on Frame 1 (instant first box!) and skip uploading silent 171KB PCM
+                if (cameraFrameCount > 0 && (nowMs - cameraLastAudioSentMs >= 4000)) {
+                    if (computeCameraAudioRms() >= 0.008) {
+                        const audioB64 = getCameraAudioBase64();
+                        if (audioB64) {
+                            formData.append("audio_b64", audioB64);
+                            cameraLastAudioSentMs = nowMs;
+                        }
+                    } else {
                         cameraLastAudioSentMs = nowMs;
                     }
                 }
-                const dtSec = cameraLastFrameMs ? Math.min(2.0, (nowMs - cameraLastFrameMs) / 1000) : 0.25;
+                const dtSec = cameraLastFrameMs ? Math.min(4.0, (nowMs - cameraLastFrameMs) / 1000) : 0.5;
                 cameraLastFrameMs = nowMs;
                 formData.append("session_id", cameraSessionId);
                 formData.append("dt_sec", dtSec.toFixed(3));
@@ -567,26 +626,21 @@ async function runCameraRealtimeLoop() {
                     statusBanner.className = "status-banner";
                     statusBanner.style.backgroundColor = "#FEE2E2";
                     statusBanner.style.color = "#991B1B";
-                    if (resp.status === 404) {
-                        const msg = "LỖI: Backend trên Kaggle chưa có API /api/analyze/frame. Vui lòng import lại babecry.ipynb mới lên Kaggle.";
-                        statusBanner.textContent = msg;
-                        resultPlaceholder.textContent = msg;
-                    } else {
-                        const msg = `LỖI CAMERA (HTTP ${resp.status}): Không thể phân tích khung hình.`;
-                        statusBanner.textContent = msg;
-                        resultPlaceholder.textContent = msg;
-                    }
+                    const msg = `LỖI CAMERA (HTTP ${resp.status}): Không thể phân tích khung hình.`;
+                    statusBanner.textContent = msg;
+                    resultPlaceholder.textContent = msg;
                     stopCameraStream();
                     return;
                 }
 
                 if (isCameraActive) {
                     const data = await resp.json();
+                    cameraFrameCount += 1;
 
                     resultPlaceholder.style.display = "none";
                     if (Array.isArray(data.boxes)) {
                         if (data.vision_ok !== false) {
-                            drawCameraOverlayBoxes(data.boxes);
+                            animateCameraOverlayTo(data.boxes);
                         }
                     } else if (data.frame_b64) {
                         outputFrame.style.display = "block";
@@ -624,7 +678,16 @@ async function runCameraRealtimeLoop() {
     }
 
     if (isCameraActive) {
-        const delay = frameHadError ? 800 : ((inputVideo.readyState >= 2 && inputVideo.videoWidth > 0) ? 350 : 50);
+        // Smart RPM pacing (~2.0s cycle) prevents hitting Gemini Free Tier RPM limits (which cause 8s fallback stalls)
+        const elapsedMs = Date.now() - reqStartMs;
+        let delay;
+        if (frameHadError) {
+            delay = 1000;
+        } else if (inputVideo.readyState < 2 || inputVideo.videoWidth <= 0) {
+            delay = 40;
+        } else {
+            delay = Math.max(150, 2000 - elapsedMs);
+        }
         cameraLoopTimer = setTimeout(runCameraRealtimeLoop, delay);
     }
 }
@@ -686,6 +749,9 @@ async function startCamera() {
         cameraSessionId = `cam_${Date.now()}`;
         cameraLastFrameMs = Date.now();
         cameraLastAudioSentMs = 0;
+        cameraFrameCount = 0;
+        cameraDisplayedBoxes = [];
+        cameraTargetBoxes = [];
         runBtn.disabled = true;
         stopBtn.disabled = false;
 
