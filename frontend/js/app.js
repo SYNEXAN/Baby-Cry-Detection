@@ -390,8 +390,8 @@ dropzone.addEventListener("drop", (e) => {
 const CLIENT_COMPRESS_MIN_BYTES = 2.5 * 1024 * 1024; // Compress uploads larger than 2.5 MB
 const CLIENT_COMPRESS_MAX_AUDIO_FILE_BYTES = 55 * 1024 * 1024; // Avoid decoding huge >55MB files in JS RAM
 const CLIENT_COMPRESS_MAX_WIDTH = 384;
-const CLIENT_COMPRESS_FPS = 1.0;
-const CLIENT_COMPRESS_MAX_FRAMES = 180;
+const CLIENT_COMPRESS_FPS = 0.5;
+const CLIENT_COMPRESS_MAX_FRAMES = 120;
 
 function encodePcm16WavBlob(float32Samples, sampleRate = 16000) {
     const numSamples = float32Samples.length;
@@ -1629,7 +1629,9 @@ let bufferedSteps = [];
 let playbackInterval = null;
 let currentPlayIdx = 0;
 let isAutoBuffering = false;
-const INITIAL_PREBUFFER_STEPS = 2;
+// Style B: Wait for Frame 1 from Gemini (~2s) so NGUOI LON / TRE EM roles are known at 0:00,
+// then MediaPipe GPU tracks every video frame smoothly at 30 FPS with zero stalling!
+const INITIAL_PREBUFFER_STEPS = 1;
 const BUFFER_PAUSE_AHEAD_SEC = 0.45;
 const BUFFER_RESUME_AHEAD_SEC = 1.4;
 let isPlaybackStarted = false;
@@ -1638,6 +1640,10 @@ let isUserDraggingSeekBar = false;
 let isVideoOverlayMode = false;
 let videoOverlayRaf = null;
 let lastOverlayStepIdx = -1;
+let videoMpTracks = [];
+let videoMpNextTrackId = 1;
+let videoMpLastTime = -1;
+let videoMpLastRenderedBoxes = [];
 
 // Time formatting helper: m:ss (matches native video controls)
 function formatTime(seconds) {
@@ -1689,10 +1695,15 @@ function startAnalysis() {
     stopVideoOverlayLoop();
     isVideoOverlayMode = false;
     lastOverlayStepIdx = -1;
+    videoMpTracks = [];
+    videoMpLastTime = -1;
+    videoMpLastRenderedBoxes = [];
     bufferedSteps = [];
     currentPlayIdx = 0;
     isPlaybackStarted = false;
     isPaused = false;
+    // Warm up MediaPipe GPU tracker in parallel while Gemini processes Frame 1
+    initCameraMediaPipe();
     if (playbackInterval) {
         clearInterval(playbackInterval);
         playbackInterval = null;
@@ -1900,6 +1911,151 @@ function renderStepMetadata(data) {
     causeStatus.textContent = data.cause_text;
 }
 
+function updateVideoMpOverlayBoxes(liveVid, geminiBoxes) {
+    if (!mpObjectDetector || !liveVid || liveVid.readyState < 2 || liveVid.videoWidth <= 0) {
+        return geminiBoxes;
+    }
+
+    const gBoxes = Array.isArray(geminiBoxes) ? geminiBoxes : [];
+    if (liveVid.currentTime === videoMpLastTime && videoMpLastRenderedBoxes.length > 0) {
+        return videoMpLastRenderedBoxes;
+    }
+
+    // If video jumped (seek/loop), reset tracks cleanly
+    if (videoMpLastTime >= 0 && Math.abs(liveVid.currentTime - videoMpLastTime) > 1.2) {
+        videoMpTracks = [];
+    }
+    videoMpLastTime = liveVid.currentTime;
+
+    const tsMs = Math.max(mpLastTimestampMs + 1, Math.round(performance.now()));
+    mpLastTimestampMs = tsMs;
+    const vw = liveVid.videoWidth;
+    const vh = liveVid.videoHeight;
+
+    let dets = [];
+    try {
+        const result = mpObjectDetector.detectForVideo(liveVid, tsMs);
+        if (result && Array.isArray(result.detections)) {
+            for (const d of result.detections) {
+                const bb = d.boundingBox;
+                if (!bb || bb.width <= 4 || bb.height <= 4) continue;
+                const score = (d.categories && d.categories[0]) ? d.categories[0].score : 0.7;
+                dets.push({
+                    x1: Math.max(0, Math.min(1, bb.originX / vw)),
+                    y1: Math.max(0, Math.min(1, bb.originY / vh)),
+                    x2: Math.max(0, Math.min(1, (bb.originX + bb.width) / vw)),
+                    y2: Math.max(0, Math.min(1, (bb.originY + bb.height) / vh)),
+                    score,
+                });
+            }
+        }
+    } catch (mpErr) {
+        console.warn("MediaPipe video detect error:", mpErr);
+        return gBoxes;
+    }
+
+    // 1. Update persistent video MediaPipe tracks (30 FPS smooth position tracking)
+    const usedTracks = new Set();
+    const nextTracks = [];
+    for (const det of dets) {
+        let bestIdx = -1;
+        let bestScore = -1e9;
+        for (let i = 0; i < videoMpTracks.length; i++) {
+            if (usedTracks.has(i)) continue;
+            const tr = videoMpTracks[i];
+            const iou = computeBoxIoU(det, tr);
+            const dist = boxCenterDist(det, tr);
+            if (iou >= 0.15 || dist < 0.28) {
+                const sc = iou * 2.0 - dist;
+                if (sc > bestScore) {
+                    bestScore = sc;
+                    bestIdx = i;
+                }
+            }
+        }
+        if (bestIdx >= 0) {
+            usedTracks.add(bestIdx);
+            const tr = videoMpTracks[bestIdx];
+            const alpha = 0.75;
+            tr.x1 = tr.x1 + (det.x1 - tr.x1) * alpha;
+            tr.y1 = tr.y1 + (det.y1 - tr.y1) * alpha;
+            tr.x2 = tr.x2 + (det.x2 - tr.x2) * alpha;
+            tr.y2 = tr.y2 + (det.y2 - tr.y2) * alpha;
+            tr.mpConf = det.score;
+            tr.misses = 0;
+            nextTracks.push(tr);
+        } else {
+            nextTracks.push({
+                id: videoMpNextTrackId++,
+                x1: det.x1,
+                y1: det.y1,
+                x2: det.x2,
+                y2: det.y2,
+                role: "pending",
+                conf: det.score,
+                mpConf: det.score,
+                misses: 0,
+            });
+        }
+    }
+    for (let i = 0; i < videoMpTracks.length; i++) {
+        if (usedTracks.has(i)) continue;
+        const tr = videoMpTracks[i];
+        tr.misses += 1;
+        if (tr.misses <= 5) nextTracks.push(tr);
+    }
+    videoMpTracks = nextTracks;
+
+    // 2. Sync semantic NGUOI LON / TRE EM roles from Gemini onto MediaPipe tracks
+    const usedGemini = new Set();
+    for (const tr of videoMpTracks) {
+        let bestG = -1;
+        let bestScore = -1e9;
+        for (let j = 0; j < gBoxes.length; j++) {
+            if (usedGemini.has(j)) continue;
+            const g = gBoxes[j];
+            const iou = computeBoxIoU(tr, g);
+            const dist = boxCenterDist(tr, g);
+            if (iou >= 0.08 || dist < 0.36) {
+                const sc = iou * 2.5 - dist;
+                if (sc > bestScore) {
+                    bestScore = sc;
+                    bestG = j;
+                }
+            }
+        }
+        if (bestG >= 0) {
+            usedGemini.add(bestG);
+            tr.role = gBoxes[bestG].role;
+            tr.conf = gBoxes[bestG].conf || tr.mpConf;
+        }
+    }
+
+    // 3. Build final boxes: 30 FPS MediaPipe boxes + any occluded baby box only Gemini detected
+    const out = videoMpTracks
+        .filter((tr) => tr.role !== "pending")
+        .map((tr) => ({
+            role: tr.role,
+            conf: tr.conf || tr.mpConf,
+            x1: tr.x1,
+            y1: tr.y1,
+            x2: tr.x2,
+            y2: tr.y2,
+        }));
+
+    for (let j = 0; j < gBoxes.length; j++) {
+        if (usedGemini.has(j)) continue;
+        const g = gBoxes[j];
+        const covered = out.some((b) => computeBoxIoU(b, g) >= 0.15 || boxCenterDist(b, g) < 0.20);
+        if (!covered) {
+            out.push(g);
+        }
+    }
+
+    videoMpLastRenderedBoxes = out.length > 0 ? out : gBoxes;
+    return videoMpLastRenderedBoxes;
+}
+
 function runVideoOverlayTick() {
     if (!isVideoOverlayMode || isCameraActive) return;
     const liveVid = document.getElementById("liveOutputVideo");
@@ -1910,9 +2066,11 @@ function runVideoOverlayTick() {
         ? liveVid.duration
         : ((inputVideo && Number.isFinite(inputVideo.duration)) ? inputVideo.duration : 0);
 
-    // Adaptive sync: if live SSE is still analyzing and video approaches the edge of analyzed frames,
-    // briefly pause video so boxes NEVER fall behind playback, then auto-resume once more steps arrive.
-    if (eventSource && bufferedSteps.length > 0 && !isPaused) {
+    const useMpHybrid = Boolean(mpObjectDetector);
+
+    // Fallback-only adaptive auto-buffering when MediaPipe is unavailable;
+    // with MediaPipe GPU 30 FPS active, video plays continuously without ever pausing for network!
+    if (!useMpHybrid && eventSource && bufferedSteps.length > 0 && !isPaused) {
         const latestAnalyzedTime = bufferedSteps[bufferedSteps.length - 1].current_time_sec || 0;
         if (!isAutoBuffering && curTime > latestAnalyzedTime + BUFFER_PAUSE_AHEAD_SEC && !liveVid.ended) {
             isAutoBuffering = true;
@@ -1935,7 +2093,11 @@ function runVideoOverlayTick() {
     if (idx >= 0) {
         const step = bufferedSteps[idx];
         const nextStep = (idx + 1 < bufferedSteps.length) ? bufferedSteps[idx + 1] : null;
-        drawCameraOverlayBoxes(interpolateStepBoxes(step, nextStep, curTime));
+        const geminiBoxes = interpolateStepBoxes(step, nextStep, curTime);
+        const finalBoxes = useMpHybrid
+            ? updateVideoMpOverlayBoxes(liveVid, geminiBoxes)
+            : geminiBoxes;
+        drawCameraOverlayBoxes(finalBoxes);
         if (!isAutoBuffering && idx !== lastOverlayStepIdx) {
             lastOverlayStepIdx = idx;
             renderStepMetadata(step);
@@ -2015,6 +2177,9 @@ function resumePlayback() {
             if (liveVid.ended) {
                 liveVid.currentTime = 0;
                 lastOverlayStepIdx = -1;
+                videoMpTracks = [];
+                videoMpLastTime = -1;
+                videoMpLastRenderedBoxes = [];
             }
             liveVid.play().catch(() => {});
         }

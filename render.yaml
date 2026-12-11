@@ -22,7 +22,9 @@ services:
       - key: GEMINI_VISION_BATCH_TIMEOUT_MS
         value: "16000"
       - key: CLOUD_VIDEO_FPS
-        value: "1.0"
+        value: "0.5"
+      - key: FIRST_BATCH_SIZE
+        value: "1"
       - key: VIDEO_BATCH_SIZE
         value: "4"
       - key: VIDEO_CONCURRENCY
@@ -40,6 +42,6 @@ services:
       - key: SILENCE_RMS_THRESH
         value: "0.008"
       - key: ADULT_CONFIRM_FRAMES
-        value: "3"
+        value: "2"
       - key: ALONE_GRACE_FRAMES
-        value: "3"
+        value: "2"
