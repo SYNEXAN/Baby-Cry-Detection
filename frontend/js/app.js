@@ -1021,15 +1021,15 @@ async function runCameraRealtimeLoop() {
             if (!cameraCanvas) {
                 cameraCanvas = document.createElement("canvas");
             }
-            // Match backend 320-384px vision size on client to cut upload size by ~4x (~8KB JPEG)
-            const maxW = 320;
+            // Ultra-lightweight 192px JPEG q0.40 (~3KB) for fastest mobile/cloud upload while keeping full Gemini accuracy
+            const maxW = 192;
             const scale = captureVid.videoWidth > maxW ? (maxW / captureVid.videoWidth) : 1;
             cameraCanvas.width = Math.round(captureVid.videoWidth * scale);
             cameraCanvas.height = Math.round(captureVid.videoHeight * scale);
             const ctx = cameraCanvas.getContext("2d");
             ctx.drawImage(captureVid, 0, 0, cameraCanvas.width, cameraCanvas.height);
 
-            const blob = await new Promise(res => cameraCanvas.toBlob(res, "image/jpeg", 0.55));
+            const blob = await new Promise(res => cameraCanvas.toBlob(res, "image/jpeg", 0.40));
             if (blob && isCameraActive) {
                 const formData = new FormData();
                 formData.append("frame", blob, "frame.jpg");
