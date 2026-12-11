@@ -15,7 +15,6 @@ import numpy as np
 from pydantic import BaseModel, Field
 
 from gemini_quota import DEFAULT_VISION_MODELS, SHARED_QUOTA_MANAGER
-from onnx_vision import OnnxPersonAgeDetector
 
 logger = logging.getLogger("CloudVision")
 
@@ -126,8 +125,7 @@ class CloudVisionDetector:
     """
 
     def __init__(self):
-        self.provider = os.getenv("VISION_PROVIDER", "onnx").strip().lower()
-        self._onnx_detector = OnnxPersonAgeDetector() if self.provider in ("auto", "onnx") else None
+        self.provider = os.getenv("VISION_PROVIDER", "gemini").strip().lower()
         self.roboflow_api_key = os.getenv("ROBOFLOW_API_KEY", "").strip()
         self.roboflow_model_id = os.getenv("ROBOFLOW_MODEL_ID", "").strip().strip("/")
         self.roboflow_api_url = os.getenv("ROBOFLOW_API_URL", "https://serverless.roboflow.com").rstrip("/")
@@ -173,10 +171,6 @@ class CloudVisionDetector:
                 self._gemini_batch_client = genai.Client(api_key=self.gemini_api_key, http_options=batch_opts)
 
     @property
-    def onnx_ready(self) -> bool:
-        return self._onnx_detector is not None and self._onnx_detector.ready
-
-    @property
     def roboflow_ready(self) -> bool:
         if not self.roboflow_api_key or not self.roboflow_model_id:
             return False
@@ -186,12 +180,10 @@ class CloudVisionDetector:
 
     @property
     def active_provider(self) -> str:
-        if self.provider in ("auto", "onnx") and self.onnx_ready:
-            return "onnx"
         if self.provider == "roboflow" and self.roboflow_ready:
             return "roboflow"
         if self._gemini_client is not None:
-            return "gemini_fallback" if self.provider in ("roboflow", "onnx") else "gemini"
+            return "gemini_fallback" if self.provider == "roboflow" else "gemini"
         return "unconfigured"
 
     def _classify_label(self, raw_class: str) -> Optional[str]:
@@ -542,11 +534,7 @@ class CloudVisionDetector:
         vision_ok = False
 
         try:
-            if provider_used == "onnx" and self._onnx_detector is not None:
-                boxes_data = self._onnx_detector.detect(frame_bgr, conf_thresh=conf_thresh, iou_thresh=iou_thresh)
-                self.last_model_used = "yolo11n+scrfd+fairface"
-                vision_ok = True
-            elif provider_used == "roboflow":
+            if provider_used == "roboflow":
                 boxes_data = self._detect_roboflow(frame_bgr, conf_thresh=conf_thresh, iou_thresh=iou_thresh)
                 vision_ok = True
             elif provider_used in ("gemini", "gemini_fallback"):
@@ -554,7 +542,7 @@ class CloudVisionDetector:
                 vision_ok = True
         except Exception as exc:
             logger.warning("Vision inference failed (%s): %s", provider_used, exc)
-            if provider_used in ("roboflow", "onnx") and self._gemini_client is not None:
+            if provider_used == "roboflow" and self._gemini_client is not None:
                 try:
                     provider_used = "gemini_fallback"
                     boxes_data = self._detect_gemini(frame_bgr, conf_thresh=conf_thresh)
@@ -582,7 +570,7 @@ class CloudVisionDetector:
         if not frames_bgr:
             return []
         provider_used = self.active_provider
-        if provider_used in ("onnx", "roboflow") or len(frames_bgr) == 1:
+        if provider_used == "roboflow" or len(frames_bgr) == 1:
             return [
                 self.detect_frame(f, conf_thresh=conf_thresh, iou_thresh=iou_thresh, draw_boxes=draw_boxes)
                 for f in frames_bgr

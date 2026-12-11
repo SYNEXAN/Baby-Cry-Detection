@@ -8,9 +8,7 @@ services:
     healthCheckPath: /health
     envVars:
       - key: VISION_PROVIDER
-        value: onnx
-      - key: AGE_CHILD_THRESH
-        value: "20.0"
+        value: gemini
       - key: GEMINI_API_KEY
         sync: false
       - key: GEMINI_MODEL

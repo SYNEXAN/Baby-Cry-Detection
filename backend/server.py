@@ -1,6 +1,6 @@
 """
-Lightweight Hybrid API Backend Server for BabeCry (No PyTorch / No GPU / No Kaggle)
-- Vision: Pure CPU ONNX Runtime (YOLO11n + SCRFD det_500m + FairFace ResNet34 + ByteTrack) with optional Gemini/Roboflow fallback
+Lightweight Cloud API Backend Server for BabeCry (No PyTorch / No ONNX / No GPU)
+- Vision: Google Gemini Vision API with Fast-Start Frame 1 + Multi-Frame Batching (384px JPEG q55) + optional Roboflow
 - Audio: NumPy RMS VAD Gate + Google Gemini Audio Cry & Cause Classifier (1-shot for short videos)
 - Quota: Shared GeminiQuotaManager with usage_metadata token tracking & exact 429 retryDelay cooldown
 
@@ -74,8 +74,7 @@ ALONE_GRACE_FRAMES = int(os.getenv("ALONE_GRACE_FRAMES", "3"))
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    # Preload ONNX Vision models & Audio client at server startup
-    # so the first analyze request does not stall waiting for model initialization
+    # Initialize Vision & Audio API clients at server startup
     loop = asyncio.get_running_loop()
     await loop.run_in_executor(None, get_vision_client)
     await loop.run_in_executor(None, get_audio_client)
@@ -84,8 +83,8 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(
     title="BabeCry Cloud API Backend",
-    description="Lightweight Multi-Modal Infant Safety & Cry Analysis API (ONNX Vision + ByteTrack + Gemini Audio)",
-    version="2.1.0",
+    description="Lightweight Cloud-API Multi-Modal Infant Safety & Cry Analysis API (Gemini Vision + Gemini Audio)",
+    version="2.2.0",
     lifespan=lifespan,
 )
 
@@ -531,12 +530,9 @@ async def stream_analysis(
             fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
             total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
             video_duration_sec = (total_frames / fps) if total_frames > 0 else 0.0
-            is_onnx = vision.active_provider == "onnx"
-            if is_onnx and vision._onnx_detector is not None:
-                vision._onnx_detector.reset_tracks()
-            effective_fps = max(2.0, CLOUD_VIDEO_FPS) if is_onnx else CLOUD_VIDEO_FPS
-            effective_batch_size = 1 if is_onnx else VIDEO_BATCH_SIZE
-            effective_concurrency = 1 if is_onnx else VIDEO_CONCURRENCY
+            effective_fps = CLOUD_VIDEO_FPS
+            effective_batch_size = VIDEO_BATCH_SIZE
+            effective_concurrency = VIDEO_CONCURRENCY
             frame_step = max(1, int(round(fps / max(0.2, effective_fps))))
             is_short_video = video_duration_sec > 0 and video_duration_sec <= AUDIO_SINGLE_SHOT_MAX_SEC
 
@@ -553,6 +549,7 @@ async def stream_analysis(
             frame_idx = 0
             eof = False
             pending_batches = deque()
+            first_batch_queued = False
 
             def _read_next_sampled():
                 nonlocal frame_idx, prev_time_sec, eof
@@ -577,9 +574,9 @@ async def stream_analysis(
                     prev_time_sec = cur_t
                     return (frame_idx, cur_t, dt, f_bgr)
 
-            def _read_next_batch():
+            def _read_next_batch(limit: int):
                 items = []
-                while not eof and len(items) < effective_batch_size:
+                while not eof and len(items) < limit:
                     item = _read_next_sampled()
                     if item is None:
                         break
@@ -587,10 +584,15 @@ async def stream_analysis(
                 return items
 
             def _fill_pending_batches():
+                nonlocal first_batch_queued
                 while not eof and len(pending_batches) < effective_concurrency:
-                    batch_items = _read_next_batch()
+                    # Send Frame 1 alone as a fast single-frame call so playback starts quickly,
+                    # then use full VIDEO_BATCH_SIZE for subsequent batches to save Gemini quota.
+                    batch_limit = 1 if not first_batch_queued else effective_batch_size
+                    batch_items = _read_next_batch(batch_limit)
                     if not batch_items:
                         break
+                    first_batch_queued = True
                     batch_frames = [it[3] for it in batch_items]
                     need_draw = not bool(overlay_only)
                     fut = loop.run_in_executor(
@@ -663,10 +665,8 @@ async def stream_analysis(
                 batch_items, fut = pending_batches.popleft()
                 _maybe_trigger_audio(batch_items[0][1])
 
-                # For cloud HTTP APIs, pipeline next batch while waiting;
-                # for CPU ONNX, keep inference strictly sequential (no CPU contention or ByteTrack race)
-                if not is_onnx:
-                    _fill_pending_batches()
+                # Keep batch pipeline saturated while awaiting the oldest in-flight batch
+                _fill_pending_batches()
 
                 batch_results = await fut
                 _maybe_trigger_audio(batch_items[-1][1])
@@ -757,9 +757,6 @@ async def stream_analysis(
                     if sampled_count == 1:
                         _start_audio_extraction()
                     await asyncio.sleep(0.005)
-
-                if is_onnx:
-                    _fill_pending_batches()
 
             if not await request.is_disconnected():
                 yield f"data: {json.dumps({'event': 'done'})}\n\n"
