@@ -24,16 +24,24 @@ services:
       - key: GEMINI_VISION_BATCH_TIMEOUT_MS
         value: "16000"
       - key: CLOUD_VIDEO_FPS
-        value: "0.8"
+        value: "1.5"
       - key: VIDEO_BATCH_SIZE
         value: "4"
       - key: VIDEO_CONCURRENCY
         value: "2"
       - key: AUDIO_WINDOW_SEC
-        value: "5.0"
+        value: "2.5"
       - key: AUDIO_SINGLE_SHOT_MAX_SEC
         value: "25.0"
       - key: CONF_THRESH
         value: "0.55"
+      - key: IOU_THRESH
+        value: "0.45"
       - key: CRY_CONF_THRESH
         value: "0.60"
+      - key: SILENCE_RMS_THRESH
+        value: "0.008"
+      - key: ADULT_CONFIRM_FRAMES
+        value: "3"
+      - key: ALONE_GRACE_FRAMES
+        value: "3"

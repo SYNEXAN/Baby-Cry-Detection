@@ -1,6 +1,6 @@
 """
-Lightweight Cloud API Backend Server for BabeCry (No PyTorch / No GPU / No Kaggle)
-- Vision: Google Gemini Vision API with Multi-Frame Batching (384px JPEG q55) + optional Roboflow
+Lightweight Hybrid API Backend Server for BabeCry (No PyTorch / No GPU / No Kaggle)
+- Vision: Pure CPU ONNX Runtime (YOLO11n + SCRFD det_500m + FairFace ResNet34 + ByteTrack) with optional Gemini/Roboflow fallback
 - Audio: NumPy RMS VAD Gate + Google Gemini Audio Cry & Cause Classifier (1-shot for short videos)
 - Quota: Shared GeminiQuotaManager with usage_metadata token tracking & exact 429 retryDelay cooldown
 
@@ -62,10 +62,10 @@ TEMP_UPLOADS.mkdir(parents=True, exist_ok=True)
 CONF_THRESH = float(os.getenv("CONF_THRESH", "0.55"))
 IOU_THRESH = float(os.getenv("IOU_THRESH", "0.45"))
 MAX_FRAME_WIDTH = int(os.getenv("MAX_FRAME_WIDTH", "384"))
-CLOUD_VIDEO_FPS = float(os.getenv("CLOUD_VIDEO_FPS", "0.8"))
+CLOUD_VIDEO_FPS = float(os.getenv("CLOUD_VIDEO_FPS", "1.5"))
 VIDEO_BATCH_SIZE = max(1, min(6, int(os.getenv("VIDEO_BATCH_SIZE", "4"))))
 VIDEO_CONCURRENCY = max(1, min(4, int(os.getenv("VIDEO_CONCURRENCY", "2"))))
-AUDIO_WINDOW_SEC = float(os.getenv("AUDIO_WINDOW_SEC", "5.0"))
+AUDIO_WINDOW_SEC = float(os.getenv("AUDIO_WINDOW_SEC", "2.5"))
 AUDIO_SINGLE_SHOT_MAX_SEC = float(os.getenv("AUDIO_SINGLE_SHOT_MAX_SEC", "25.0"))
 AUDIO_COOLDOWN_SEC = float(os.getenv("AUDIO_COOLDOWN_SEC", "3.0"))
 ADULT_CONFIRM_FRAMES = int(os.getenv("ADULT_CONFIRM_FRAMES", "3"))
@@ -73,7 +73,7 @@ ALONE_GRACE_FRAMES = int(os.getenv("ALONE_GRACE_FRAMES", "3"))
 
 app = FastAPI(
     title="BabeCry Cloud API Backend",
-    description="Lightweight Cloud-API Multi-Modal Infant Safety & Cry Analysis API (Gemini Batch Vision + Audio)",
+    description="Lightweight Multi-Modal Infant Safety & Cry Analysis API (ONNX Vision + ByteTrack + Gemini Audio)",
     version="2.1.0",
 )
 

@@ -121,8 +121,8 @@ Baby-Cry-Detection/
 | `AGE_CHILD_THRESH` | `20.0` | Ngưỡng tuổi phân loại `TRE EM` (`<= 20`) vs `NGUOI LON` (`> 20`) |
 | `GEMINI_API_KEY` | *(bắt buộc cho Audio)* | API Key Google Gemini |
 | `GEMINI_MODEL` | `gemini-3.5-flash-lite` | Model Gemini mặc định cho Audio (và Vision nếu dùng `gemini`) |
-| `CLOUD_VIDEO_FPS` | `0.8` | Số khung hình/giây trích xuất khi phân tích video (local có thể đặt `1.5`) |
-| `AUDIO_WINDOW_SEC` | `5.0` | Độ dài cửa sổ audio (giây) cho video dài / camera (local có thể đặt `2.5`) |
+| `CLOUD_VIDEO_FPS` | `1.5` | Số khung hình/giây trích xuất khi phân tích video (ONNX ép tối thiểu `2.0` FPS) |
+| `AUDIO_WINDOW_SEC` | `2.5` | Độ dài cửa sổ audio (giây) cho video dài / camera |
 | `AUDIO_SINGLE_SHOT_MAX_SEC` | `25.0` | Ngưỡng thời lượng video tối đa để gọi phân tích audio 1 lần duy nhất |
 | `CONF_THRESH` | `0.55` | Ngưỡng confidence nhận diện người |
 | `IOU_THRESH` | `0.45` | Ngưỡng IoU cho NMS |
