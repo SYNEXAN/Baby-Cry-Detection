@@ -248,6 +248,11 @@ def _format_audio_texts(vad: dict, cry: dict, is_camera: bool = False) -> tuple[
             f"{cry['vietnamese_cause']} ({cry['confidence'] * 100:.1f}%)",
         )
     status = vad.get("status")
+    if status == "PENDING":
+        return (
+            "Đang phân tích luồng âm thanh...",
+            vad.get("label", "Đang kiểm tra tiếng khóc..."),
+        )
     if status == "AMBIENT_NOISE":
         return (
             "Tiếng ồn môi trường / Tiếng quạt (Không phải tiếng khóc)",
@@ -654,9 +659,10 @@ async def stream_analysis(
                 yield f"data: {json.dumps({'event': 'done'})}\n\n"
                 return
 
-        # Defer audio extraction until right after Batch 1 is yielded
+        # Start audio extraction right away in parallel with Gemini Vision HTTP call (~0.1s ffmpeg)
         audio_extract_fut = None
         audio_extract_started = False
+        active_audio_task: Optional[asyncio.Task] = None
         full_audio: Optional[np.ndarray] = None
         audio_extracted = False
         short_video_audio_triggered = False
@@ -674,6 +680,8 @@ async def stream_analysis(
                 audio_extract_fut = loop.run_in_executor(
                     None, lambda: extract_audio_from_video(str(clean_path), TARGET_SR)
                 )
+
+        _start_audio_extraction()
 
         try:
             if is_bundle:
@@ -703,7 +711,20 @@ async def stream_analysis(
             last_audio_bucket = -1
             last_valid_boxes = []
             consecutive_vision_errors = 0
-            vad, cry = audio_analyzer.analyze_audio_chunk(None, TARGET_SR)
+            vad = {"is_cry": False, "status": "PENDING", "label": "Đang kiểm tra tiếng khóc..."}
+            cry = {
+                "primary_cause": "none",
+                "vietnamese_cause": "Đang kiểm tra tiếng khóc...",
+                "confidence": 0.0,
+                "probabilities": {},
+            }
+            last_step_state = {
+                "confirmed_alone": False,
+                "alone_dur": 0.0,
+                "cur_baby": 0,
+                "pct_done": 0,
+                "emitted_audio_status": "PENDING",
+            }
 
             frame_idx = 0
             eof = False
@@ -782,15 +803,17 @@ async def stream_analysis(
                     pending_batches.append((batch_items, fut))
 
             def _maybe_trigger_audio(cur_t: float):
-                nonlocal full_audio, audio_extracted, short_video_audio_triggered, last_audio_bucket
+                nonlocal full_audio, audio_extracted, short_video_audio_triggered, last_audio_bucket, active_audio_task
                 if not audio_extracted and audio_extract_fut is not None and audio_extract_fut.done():
                     audio_extracted = True
                     try:
                         full_audio = audio_extract_fut.result()
                     except Exception:
                         full_audio = None
+                    if full_audio is None or full_audio.size < int(TARGET_SR * 0.25):
+                        tracker.last_vad, tracker.last_cry = audio_analyzer.analyze_audio_chunk(None, TARGET_SR)
 
-                if full_audio is None or tracker.audio_in_flight:
+                if full_audio is None or full_audio.size < int(TARGET_SR * 0.25) or tracker.audio_in_flight:
                     return
 
                 if is_short_video:
@@ -808,7 +831,7 @@ async def stream_analysis(
                         finally:
                             tracker.audio_in_flight = False
 
-                    asyncio.create_task(_bg_short_audio(full_audio))
+                    active_audio_task = asyncio.create_task(_bg_short_audio(full_audio))
                     return
 
                 audio_bucket = int(cur_t // AUDIO_WINDOW_SEC)
@@ -828,7 +851,7 @@ async def stream_analysis(
                         finally:
                             tracker.audio_in_flight = False
 
-                    asyncio.create_task(_bg_stream_audio(audio_chunk))
+                    active_audio_task = asyncio.create_task(_bg_stream_audio(audio_chunk))
 
             # Queue Batch 1 (2 frames = first 2s), stagger 200ms, then queue Batch 2 (4 frames) in parallel
             # so Batch 2 arrives right behind Batch 1 while the user watches the first 2 seconds.
@@ -934,21 +957,75 @@ async def stream_analysis(
                         "probabilities": cry.get("probabilities", {}),
                     }
                     yield f"data: {json.dumps(payload)}\n\n"
+                    last_step_state = {
+                        "confirmed_alone": confirmed_alone,
+                        "alone_dur": alone_dur,
+                        "cur_baby": cur_baby,
+                        "pct_done": pct_done,
+                        "emitted_audio_status": vad.get("status", "PENDING"),
+                    }
                     await asyncio.sleep(0.005)
 
                 if not first_frame_yielded:
-                    # Flush Batch 1 immediately past Render/Cloudflare proxy buffers and start audio extraction
+                    # Flush Batch 1 immediately past Render/Cloudflare proxy buffers
                     yield sse_flush_padding
                     first_frame_yielded = True
-                    _start_audio_extraction()
 
+            # Wait for any in-flight audio extraction/classification before ending the stream
+            # so short videos (e.g. 10s cry clips) ALWAYS deliver their audio & cry diagnosis!
             if not await request.is_disconnected():
+                if not audio_extracted and audio_extract_fut is not None:
+                    try:
+                        full_audio = await asyncio.wait_for(asyncio.shield(audio_extract_fut), timeout=6.0)
+                    except Exception:
+                        full_audio = None
+                    audio_extracted = True
+                    if full_audio is None or full_audio.size < int(TARGET_SR * 0.25):
+                        tracker.last_vad, tracker.last_cry = audio_analyzer.analyze_audio_chunk(None, TARGET_SR)
+                    else:
+                        _maybe_trigger_audio(prev_time_sec)
+
+                if active_audio_task is not None and not active_audio_task.done():
+                    try:
+                        await asyncio.wait_for(active_audio_task, timeout=12.0)
+                    except Exception:
+                        pass
+
+                if tracker.last_vad is not None and tracker.last_cry is not None:
+                    vad, cry = tracker.last_vad, tracker.last_cry
+                    if last_step_state["emitted_audio_status"] != vad.get("status") or vad.get("is_cry"):
+                        fusion = _build_fusion_status(
+                            confirmed_alone=last_step_state["confirmed_alone"],
+                            alone_dur=last_step_state["alone_dur"],
+                            cur_baby=last_step_state["cur_baby"],
+                            has_confirmed_adult=tracker.has_confirmed_adult,
+                            is_crying=vad["is_cry"],
+                            cause_str=cry["vietnamese_cause"],
+                            max_baby=max_baby,
+                        )
+                        audio_text, cause_text = _format_audio_texts(vad, cry, is_camera=False)
+                        audio_payload = {
+                            "event": "audio_update",
+                            "is_short_video": is_short_video,
+                            "is_cry": bool(vad.get("is_cry")),
+                            "badge": fusion["badge"],
+                            "color": fusion["color"],
+                            "title": f"[{fusion['badge']}] {fusion['title']} ({last_step_state['pct_done']}%)",
+                            "description": fusion["description"],
+                            "audio_text": audio_text,
+                            "cause_text": cause_text,
+                            "probabilities": cry.get("probabilities", {}),
+                        }
+                        yield f"data: {json.dumps(audio_payload)}\n\n"
+
                 yield f"data: {json.dumps({'event': 'done'})}\n\n"
         finally:
             if cap is not None:
                 cap.release()
             if audio_extract_fut is not None and not audio_extract_fut.done():
                 audio_extract_fut.cancel()
+            if active_audio_task is not None and not active_audio_task.done():
+                active_audio_task.cancel()
 
     return StreamingResponse(
         sse_generator(),

@@ -1809,6 +1809,36 @@ function startAnalysis() {
                 return;
             }
 
+            if (data.event === "audio_update") {
+                // Backfill audio & cry diagnosis onto buffered steps that were emitted while audio was still pending
+                for (const st of bufferedSteps) {
+                    const wasPending = !st.audio_text || st.audio_text.includes("Đang phân tích");
+                    if (wasPending || data.is_short_video) {
+                        st.audio_text = data.audio_text;
+                        st.cause_text = data.cause_text;
+                        st.probabilities = data.probabilities || st.probabilities;
+                        if (data.is_cry) {
+                            st.badge = data.badge;
+                            st.color = data.color;
+                            st.title = data.title;
+                            st.description = data.description;
+                        }
+                    }
+                }
+                if (audioStatus) audioStatus.textContent = data.audio_text;
+                if (causeStatus) causeStatus.textContent = data.cause_text;
+                if (data.is_cry && statusBanner) {
+                    statusBanner.className = "status-banner active";
+                    statusBanner.style.backgroundColor = data.color || "#DC2626";
+                    statusBanner.style.color = "#FFFFFF";
+                    statusBanner.innerHTML = `
+                        <div class="banner-title">${data.title}</div>
+                        <div class="banner-desc">${data.description}</div>
+                    `;
+                }
+                return;
+            }
+
             if (data.event === "step") {
                 bufferedSteps.push(data);
                 if (!isPlaybackStarted) {
