@@ -212,10 +212,15 @@ class GeminiQuotaManager:
         bucket = parse_quota_bucket_model(err_str, model_name)
         is_hard = False
 
-        if "404" in err_str or "400" in err_str or "NOT_FOUND" in err_str or "INVALID_ARGUMENT" in err_str:
+        if "404" in err_str or "NOT_FOUND" in err_str:
             cooldown = 86400.0
-            reason = "invalid_or_not_found"
+            reason = "model_not_found"
             is_hard = True
+        elif "400" in err_str or "INVALID_ARGUMENT" in err_str:
+            # Never ban a healthy model for 24h on a bad request / parameter error
+            cooldown = 5.0
+            reason = "invalid_argument"
+            is_hard = False
         elif "429" in err_str or "RESOURCE_EXHAUSTED" in err_str:
             parsed_delay = parse_retry_delay_seconds(err_str)
             if is_daily_quota_error(err_str):

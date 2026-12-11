@@ -143,7 +143,7 @@ class CloudAudioAnalyzer:
         self.last_model_used: str = ""
         self.silence_rms_thresh = float(os.getenv("SILENCE_RMS_THRESH", "0.008"))
         self.cry_conf_thresh = float(os.getenv("CRY_CONF_THRESH", "0.60"))
-        self.timeout_ms = int(os.getenv("GEMINI_AUDIO_TIMEOUT_MS", "10000"))
+        self.timeout_ms = max(10000, int(os.getenv("GEMINI_AUDIO_TIMEOUT_MS", "10000")))
 
         self._client = None
         if self.gemini_api_key:

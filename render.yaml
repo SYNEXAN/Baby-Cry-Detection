@@ -18,7 +18,7 @@ services:
       - key: GEMINI_VISION_JPEG_QUALITY
         value: "55"
       - key: GEMINI_VISION_TIMEOUT_MS
-        value: "6000"
+        value: "10000"
       - key: GEMINI_VISION_BATCH_TIMEOUT_MS
         value: "16000"
       - key: CLOUD_VIDEO_FPS
