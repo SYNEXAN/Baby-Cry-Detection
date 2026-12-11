@@ -326,15 +326,24 @@ async def upload_video(file: UploadFile = File(...)):
     safe_name = os.path.basename(file.filename).replace(" ", "_")
     target_path = TEMP_UPLOADS / safe_name
 
-    contents = await file.read()
-    with open(target_path, "wb") as f:
-        f.write(contents)
+    total_bytes = 0
+    chunk_size = 1024 * 1024  # 1 MB chunks to minimize RAM footprint on Render Free (512MB)
+    try:
+        with open(target_path, "wb") as f:
+            while True:
+                chunk = await file.read(chunk_size)
+                if not chunk:
+                    break
+                f.write(chunk)
+                total_bytes += len(chunk)
+    finally:
+        await file.close()
 
     return JSONResponse(content={
         "status": "success",
         "filename": safe_name,
         "path": f"temp_uploads/{safe_name}",
-        "size_mb": round(len(contents) / (1024 * 1024), 2),
+        "size_mb": round(total_bytes / (1024 * 1024), 2),
     })
 
 

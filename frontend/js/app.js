@@ -117,6 +117,7 @@ const examplesGrid = document.getElementById("examplesGrid");
 
 // State
 let currentVideoPath = "";
+let currentUploadedObjectUrl = "";
 let eventSource = null;
 let isAnalyzing = false;
 let cameraStream = null;
@@ -206,6 +207,10 @@ function selectExample(path, cardElement, thumbnailUrl) {
         stopAnalysis();
     }
 
+    if (currentUploadedObjectUrl) {
+        URL.revokeObjectURL(currentUploadedObjectUrl);
+        currentUploadedObjectUrl = "";
+    }
     currentVideoPath = path;
 
     // Highlight selected card
@@ -261,6 +266,39 @@ dropzone.addEventListener("drop", (e) => {
     }
 });
 
+function uploadFileWithProgress(file, onProgress) {
+    return new Promise((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        const formData = new FormData();
+        formData.append("file", file);
+
+        xhr.open("POST", `${API_BASE_URL}/api/upload`, true);
+
+        xhr.upload.onprogress = (e) => {
+            if (e.lengthComputable && typeof onProgress === "function") {
+                const pct = Math.min(100, Math.round((e.loaded / e.total) * 100));
+                onProgress(pct, e.loaded, e.total);
+            }
+        };
+
+        xhr.onload = () => {
+            if (xhr.status >= 200 && xhr.status < 300) {
+                try {
+                    resolve(JSON.parse(xhr.responseText));
+                } catch (parseErr) {
+                    reject(new Error("Phản hồi JSON từ server không hợp lệ."));
+                }
+            } else {
+                reject(new Error(`Lỗi HTTP ${xhr.status} khi tải lên video.`));
+            }
+        };
+
+        xhr.onerror = () => reject(new Error("Lỗi kết nối mạng khi tải lên video."));
+        xhr.onabort = () => reject(new Error("Đã huỷ tải lên video."));
+        xhr.send(formData);
+    });
+}
+
 async function handleUploadFile(file) {
     if (cameraStream) {
         stopCameraStream();
@@ -272,41 +310,48 @@ async function handleUploadFile(file) {
     // Unselect examples
     document.querySelectorAll(".example-card").forEach(c => c.classList.remove("selected"));
 
-    const formData = new FormData();
-    formData.append("file", file);
+    // Preview immediately from local browser memory (0ms, no re-downloading from Render)
+    if (currentUploadedObjectUrl) {
+        URL.revokeObjectURL(currentUploadedObjectUrl);
+    }
+    currentUploadedObjectUrl = URL.createObjectURL(file);
+    currentVideoPath = "";
 
+    inputVideo.srcObject = null;
+    inputVideo.muted = false;
+    inputVideo.controls = true;
+    inputVideo.poster = "";
+    inputVideo.src = currentUploadedObjectUrl;
+    inputVideo.style.display = "block";
+    dropzone.style.display = "none";
+    inputVideo.load();
+    resetOutputs();
+
+    const totalMB = (file.size / (1024 * 1024)).toFixed(2);
+    runBtn.disabled = true;
     statusBanner.className = "status-banner";
     statusBanner.style.backgroundColor = "#F1F5F9";
     statusBanner.style.color = "#475569";
-    statusBanner.textContent = `ĐANG TẢI LÊN: ${file.name} (${(file.size / (1024 * 1024)).toFixed(2)} MB)...`;
+    statusBanner.textContent = `ĐANG TẢI LÊN: ${file.name} (0.00 / ${totalMB} MB — 0%)...`;
 
     try {
-        const response = await fetch(`${API_BASE_URL}/api/upload`, {
-            method: "POST",
-            body: formData
+        const data = await uploadFileWithProgress(file, (pct, loaded, total) => {
+            const loadedMB = (loaded / (1024 * 1024)).toFixed(2);
+            const totMB = (total / (1024 * 1024)).toFixed(2);
+            if (pct >= 100) {
+                statusBanner.textContent = `ĐANG LƯU TRÊN SERVER: ${file.name} (${totMB} MB — 100%)...`;
+            } else {
+                statusBanner.textContent = `ĐANG TẢI LÊN: ${file.name} (${loadedMB} / ${totMB} MB — ${pct}%)...`;
+            }
         });
 
-        if (!response.ok) {
-            throw new Error("Lỗi khi tải lên video.");
-        }
-
-        const data = await response.json();
         currentVideoPath = data.path;
-
-        inputVideo.srcObject = null;
-        inputVideo.muted = false;
-        inputVideo.controls = true;
-        inputVideo.poster = "";
-        inputVideo.src = `${API_BASE_URL}/api/video?path=${encodeURIComponent(currentVideoPath)}`;
-        inputVideo.style.display = "block";
-        dropzone.style.display = "none";
-        inputVideo.load();
-
+        runBtn.disabled = false;
         statusBanner.textContent = `SẴN SÀNG: Đã tải lên thành công ${data.filename}. Vui lòng bấm "Phân Tích Video".`;
-        resetOutputs();
         return true;
     } catch (err) {
         console.error("Upload failed:", err);
+        runBtn.disabled = false;
         statusBanner.textContent = `LỖI: Không thể tải lên video. Vui lòng thử lại.`;
         return false;
     }
@@ -870,9 +915,11 @@ function startAnalysis() {
     `;
 
     const streamUrl = `${API_BASE_URL}/api/analyze/stream?video_path=${encodeURIComponent(currentVideoPath)}&overlay_only=1`;
-    const mediaUrl = currentVideoPath.startsWith("VIDEO_TEST/")
-        ? currentVideoPath
-        : `${API_BASE_URL}/api/video?path=${encodeURIComponent(currentVideoPath)}`;
+    const mediaUrl = currentUploadedObjectUrl
+        ? currentUploadedObjectUrl
+        : currentVideoPath.startsWith("VIDEO_TEST/")
+            ? currentVideoPath
+            : `${API_BASE_URL}/api/video?path=${encodeURIComponent(currentVideoPath)}`;
     if (inputVideo && !inputVideo.paused) {
         inputVideo.pause();
     }
