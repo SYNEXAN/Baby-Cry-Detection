@@ -141,6 +141,20 @@ let cameraBoxAnimRaf = null;
 let cameraBoxAnimStartMs = 0;
 const CAMERA_BOX_LERP_MS = 220;
 
+// Hybrid Camera Realtime: Client-side 30 FPS MediaPipe Person Tracker + Background Gemini Role Classifier
+const MP_TASKS_VISION_URL = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+const MP_WASM_ROOT = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm";
+const MP_OBJECT_MODEL_URL = "https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite0/float16/1/efficientdet_lite0.tflite";
+let mpObjectDetector = null;
+let mpInitPromise = null;
+let mpRafId = null;
+let mpLastVideoTime = -1;
+let mpLastTimestampMs = 0;
+let cameraMpTracks = [];
+let cameraMpNextTrackId = 1;
+let lastGeminiCameraBoxes = [];
+let lastGeminiCameraMs = 0;
+
 const DEFAULT_EXAMPLES = [
     {
         filename: "yts4.mp4",
@@ -888,11 +902,13 @@ function drawCameraOverlayBoxes(boxes) {
         const bh = (b.y2 - b.y1) * drawH;
         if (bw <= 2 || bh <= 2) continue;
 
+        const isPending = b.role === "pending";
         const isAdult = b.role === "adult";
-        const color = isAdult ? "#00FFA3" : "#FF3232";
+        const color = isPending ? "#38BDF8" : (isAdult ? "#00FFA3" : "#FF3232");
         const idStr = (typeof b.track_id === "number") ? ` #${b.track_id}` : "";
         const ageStr = (typeof b.age === "number" && Number.isFinite(b.age)) ? ` ~${Math.round(b.age)}t` : "";
-        const label = `${isAdult ? "NGUOI LON" : "TRE EM"}${idStr}${ageStr} ${Math.round((b.conf || 0.85) * 100)}%`;
+        const roleLabel = isPending ? "DANG XAC DINH" : (isAdult ? "NGUOI LON" : "TRE EM");
+        const label = `${roleLabel}${idStr}${ageStr} ${Math.round((b.conf || 0.85) * 100)}%`;
 
         ctx.strokeStyle = color;
         ctx.strokeRect(x1, y1, bw, bh);
@@ -918,6 +934,14 @@ function redrawOverlayOnResize() {
 
 function stopCameraStream() {
     isCameraActive = false;
+    if (mpRafId) {
+        cancelAnimationFrame(mpRafId);
+        mpRafId = null;
+    }
+    mpLastVideoTime = -1;
+    cameraMpTracks = [];
+    lastGeminiCameraBoxes = [];
+    lastGeminiCameraMs = 0;
     if (cameraLoopTimer) {
         clearTimeout(cameraLoopTimer);
         cameraLoopTimer = null;
@@ -1008,6 +1032,259 @@ function animateCameraOverlayTo(newBoxes) {
     cameraBoxAnimRaf = requestAnimationFrame(tick);
 }
 
+function computeBoxIoU(a, b) {
+    const ix1 = Math.max(a.x1, b.x1);
+    const iy1 = Math.max(a.y1, b.y1);
+    const ix2 = Math.min(a.x2, b.x2);
+    const iy2 = Math.min(a.y2, b.y2);
+    const inter = Math.max(0, ix2 - ix1) * Math.max(0, iy2 - iy1);
+    const areaA = Math.max(0, a.x2 - a.x1) * Math.max(0, a.y2 - a.y1);
+    const areaB = Math.max(0, b.x2 - b.x1) * Math.max(0, b.y2 - b.y1);
+    const union = areaA + areaB - inter;
+    return union > 0 ? inter / union : 0;
+}
+
+function boxCenterDist(a, b) {
+    const acx = (a.x1 + a.x2) * 0.5;
+    const acy = (a.y1 + a.y2) * 0.5;
+    const bcx = (b.x1 + b.x2) * 0.5;
+    const bcy = (b.y1 + b.y2) * 0.5;
+    return Math.hypot(acx - bcx, acy - bcy);
+}
+
+async function initCameraMediaPipe() {
+    if (mpObjectDetector) return mpObjectDetector;
+    if (mpInitPromise) return mpInitPromise;
+
+    mpInitPromise = (async () => {
+        try {
+            const visionPkg = await import(MP_TASKS_VISION_URL);
+            const { FilesetResolver, ObjectDetector } = visionPkg;
+            const fileset = await FilesetResolver.forVisionTasks(MP_WASM_ROOT);
+            try {
+                mpObjectDetector = await ObjectDetector.createFromOptions(fileset, {
+                    baseOptions: {
+                        modelAssetPath: MP_OBJECT_MODEL_URL,
+                        delegate: "GPU",
+                    },
+                    runningMode: "VIDEO",
+                    scoreThreshold: 0.35,
+                    maxResults: 6,
+                    categoryAllowlist: ["person"],
+                });
+            } catch (gpuErr) {
+                console.warn("MediaPipe GPU delegate unavailable, falling back to CPU:", gpuErr);
+                mpObjectDetector = await ObjectDetector.createFromOptions(fileset, {
+                    baseOptions: {
+                        modelAssetPath: MP_OBJECT_MODEL_URL,
+                        delegate: "CPU",
+                    },
+                    runningMode: "VIDEO",
+                    scoreThreshold: 0.35,
+                    maxResults: 6,
+                    categoryAllowlist: ["person"],
+                });
+            }
+            return mpObjectDetector;
+        } catch (err) {
+            console.warn("MediaPipe ObjectDetector init failed (using Gemini-only camera mode):", err);
+            mpInitPromise = null;
+            return null;
+        }
+    })();
+
+    return mpInitPromise;
+}
+
+function updateMpTracksWithDetections(dets, nowMs) {
+    const usedTracks = new Set();
+    const updatedTracks = [];
+
+    for (const det of dets) {
+        let bestIdx = -1;
+        let bestScore = -1e9;
+        for (let i = 0; i < cameraMpTracks.length; i++) {
+            if (usedTracks.has(i)) continue;
+            const tr = cameraMpTracks[i];
+            const iou = computeBoxIoU(det, tr);
+            const dist = boxCenterDist(det, tr);
+            if (iou >= 0.15 || dist < 0.28) {
+                const score = iou * 2.0 - dist;
+                if (score > bestScore) {
+                    bestScore = score;
+                    bestIdx = i;
+                }
+            }
+        }
+
+        if (bestIdx >= 0) {
+            usedTracks.add(bestIdx);
+            const tr = cameraMpTracks[bestIdx];
+            // Responsive EMA (0.72 new) for instant tracking with zero jitter
+            const alpha = 0.72;
+            tr.x1 = tr.x1 + (det.x1 - tr.x1) * alpha;
+            tr.y1 = tr.y1 + (det.y1 - tr.y1) * alpha;
+            tr.x2 = tr.x2 + (det.x2 - tr.x2) * alpha;
+            tr.y2 = tr.y2 + (det.y2 - tr.y2) * alpha;
+            tr.mpConf = det.score;
+            tr.misses = 0;
+            tr.lastSeenAt = nowMs;
+            updatedTracks.push(tr);
+        } else {
+            // New person track: try inheriting role from a fresh Gemini detection if overlapping
+            let initRole = "pending";
+            let initConf = det.score;
+            if (nowMs - lastGeminiCameraMs < 5000 && lastGeminiCameraBoxes.length > 0) {
+                let bestG = null;
+                let bestGScore = -1e9;
+                for (const g of lastGeminiCameraBoxes) {
+                    const iou = computeBoxIoU(det, g);
+                    const dist = boxCenterDist(det, g);
+                    if (iou >= 0.15 || dist < 0.30) {
+                        const sc = iou * 2.0 - dist;
+                        if (sc > bestGScore) {
+                            bestGScore = sc;
+                            bestG = g;
+                        }
+                    }
+                }
+                if (bestG) {
+                    initRole = bestG.role;
+                    initConf = bestG.conf || det.score;
+                }
+            }
+            updatedTracks.push({
+                id: cameraMpNextTrackId++,
+                x1: det.x1,
+                y1: det.y1,
+                x2: det.x2,
+                y2: det.y2,
+                role: initRole,
+                conf: initConf,
+                mpConf: det.score,
+                roleUpdatedAt: initRole === "pending" ? 0 : nowMs,
+                lastSeenAt: nowMs,
+                misses: 0,
+            });
+        }
+    }
+
+    // Keep recently-seen tracks briefly (up to 6 frames ~200ms) to avoid single-frame flicker
+    for (let i = 0; i < cameraMpTracks.length; i++) {
+        if (usedTracks.has(i)) continue;
+        const tr = cameraMpTracks[i];
+        tr.misses += 1;
+        if (tr.misses <= 6) {
+            updatedTracks.push(tr);
+        }
+    }
+
+    cameraMpTracks = updatedTracks;
+}
+
+function mergeGeminiRolesIntoMpTracks(geminiBoxes) {
+    const nowMs = Date.now();
+    lastGeminiCameraBoxes = Array.isArray(geminiBoxes) ? geminiBoxes : [];
+    lastGeminiCameraMs = nowMs;
+    if (cameraMpTracks.length === 0 || lastGeminiCameraBoxes.length === 0) return;
+
+    const usedTracks = new Set();
+    for (const g of lastGeminiCameraBoxes) {
+        let bestIdx = -1;
+        let bestScore = -1e9;
+        for (let i = 0; i < cameraMpTracks.length; i++) {
+            if (usedTracks.has(i)) continue;
+            const tr = cameraMpTracks[i];
+            const iou = computeBoxIoU(g, tr);
+            const dist = boxCenterDist(g, tr);
+            if (iou >= 0.08 || dist < 0.40) {
+                const sc = iou * 2.5 - dist;
+                if (sc > bestScore) {
+                    bestScore = sc;
+                    bestIdx = i;
+                }
+            }
+        }
+        if (bestIdx >= 0) {
+            usedTracks.add(bestIdx);
+            cameraMpTracks[bestIdx].role = g.role;
+            cameraMpTracks[bestIdx].conf = g.conf || cameraMpTracks[bestIdx].mpConf;
+            cameraMpTracks[bestIdx].roleUpdatedAt = nowMs;
+        }
+    }
+}
+
+function runCameraMediaPipeLoop() {
+    if (!isCameraActive || !mpObjectDetector) {
+        mpRafId = null;
+        return;
+    }
+
+    const liveVid = document.getElementById("liveOutputVideo");
+    const captureVid = (liveVid && liveVid.readyState >= 2 && liveVid.videoWidth > 0) ? liveVid : inputVideo;
+
+    if (captureVid && captureVid.readyState >= 2 && captureVid.videoWidth > 0) {
+        if (captureVid.currentTime !== mpLastVideoTime) {
+            mpLastVideoTime = captureVid.currentTime;
+            const nowMs = Date.now();
+            const tsMs = Math.max(mpLastTimestampMs + 1, Math.round(performance.now()));
+            mpLastTimestampMs = tsMs;
+            try {
+                const result = mpObjectDetector.detectForVideo(captureVid, tsMs);
+                const vw = captureVid.videoWidth;
+                const vh = captureVid.videoHeight;
+                const dets = [];
+                if (result && Array.isArray(result.detections)) {
+                    for (const d of result.detections) {
+                        const bb = d.boundingBox;
+                        if (!bb || bb.width <= 4 || bb.height <= 4) continue;
+                        const score = (d.categories && d.categories[0]) ? d.categories[0].score : 0.7;
+                        dets.push({
+                            x1: Math.max(0, Math.min(1, bb.originX / vw)),
+                            y1: Math.max(0, Math.min(1, bb.originY / vh)),
+                            x2: Math.max(0, Math.min(1, (bb.originX + bb.width) / vw)),
+                            y2: Math.max(0, Math.min(1, (bb.originY + bb.height) / vh)),
+                            score,
+                        });
+                    }
+                }
+                updateMpTracksWithDetections(dets, nowMs);
+
+                const renderBoxes = cameraMpTracks.map((tr) => ({
+                    role: tr.role,
+                    conf: tr.role === "pending" ? tr.mpConf : tr.conf,
+                    x1: tr.x1,
+                    y1: tr.y1,
+                    x2: tr.x2,
+                    y2: tr.y2,
+                }));
+
+                // If MediaPipe momentarily missed a tiny occluded baby that Gemini just saw (<3.5s), show Gemini box
+                if (nowMs - lastGeminiCameraMs < 3500 && lastGeminiCameraBoxes.length > 0) {
+                    for (const g of lastGeminiCameraBoxes) {
+                        const alreadyCovered = renderBoxes.some(
+                            (rb) => computeBoxIoU(rb, g) >= 0.15 || boxCenterDist(rb, g) < 0.22
+                        );
+                        if (!alreadyCovered) {
+                            renderBoxes.push(g);
+                        }
+                    }
+                }
+
+                drawCameraOverlayBoxes(renderBoxes);
+            } catch (mpErr) {
+                console.warn("MediaPipe frame detect error:", mpErr);
+            }
+        }
+    }
+
+    if (isCameraActive) {
+        mpRafId = requestAnimationFrame(runCameraMediaPipeLoop);
+    } else {
+        mpRafId = null;
+    }
+}
+
 async function runCameraRealtimeLoop() {
     if (!isCameraActive || !cameraStream) return;
     let frameHadError = false;
@@ -1077,7 +1354,12 @@ async function runCameraRealtimeLoop() {
                     resultPlaceholder.style.display = "none";
                     if (Array.isArray(data.boxes)) {
                         if (data.vision_ok !== false) {
-                            animateCameraOverlayTo(data.boxes);
+                            if (mpObjectDetector) {
+                                // MediaPipe owns 30 FPS box positions; Gemini updates semantic adult/baby roles
+                                mergeGeminiRolesIntoMpTracks(data.boxes);
+                            } else {
+                                animateCameraOverlayTo(data.boxes);
+                            }
                         }
                     } else if (data.frame_b64) {
                         outputFrame.style.display = "block";
@@ -1123,7 +1405,9 @@ async function runCameraRealtimeLoop() {
         } else if (!captureVid || captureVid.readyState < 2 || captureVid.videoWidth <= 0) {
             delay = 40;
         } else {
-            delay = Math.max(150, 2000 - elapsedMs);
+            // When 30 FPS MediaPipe tracker is active, Gemini only needs to refresh roles every ~2.5s
+            const targetCycleMs = mpObjectDetector ? 2500 : 2000;
+            delay = Math.max(150, targetCycleMs - elapsedMs);
         }
         cameraLoopTimer = setTimeout(runCameraRealtimeLoop, delay);
     }
@@ -1218,8 +1502,15 @@ async function startCamera() {
         statusBanner.className = "status-banner";
         statusBanner.style.backgroundColor = "#FEF3C7";
         statusBanner.style.color = "#92400E";
-        statusBanner.textContent = "CAMERA REALTIME: Đang phân tích hình ảnh và âm thanh trực tiếp...";
+        statusBanner.textContent = "CAMERA REALTIME: Đang khởi động bộ bám khung hình 30 FPS & kết nối Gemini...";
 
+        // Start 30 FPS client-side MediaPipe tracker in parallel with background Gemini role/audio loop
+        initCameraMediaPipe().then((detector) => {
+            if (detector && isCameraActive && !mpRafId) {
+                mpLastVideoTime = -1;
+                mpRafId = requestAnimationFrame(runCameraMediaPipeLoop);
+            }
+        });
         runCameraRealtimeLoop();
     } catch (err) {
         console.error("Camera access error:", err);
