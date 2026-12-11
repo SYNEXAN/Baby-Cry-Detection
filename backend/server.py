@@ -853,12 +853,48 @@ async def stream_analysis(
 
                     active_audio_task = asyncio.create_task(_bg_stream_audio(audio_chunk))
 
-            # Queue Batch 1 (2 frames = first 2s), stagger 200ms, then queue Batch 2 (4 frames) in parallel
-            # so Batch 2 arrives right behind Batch 1 while the user watches the first 2 seconds.
+            def _build_audio_update_event(cur_vad: dict, cur_cry: dict) -> dict:
+                fusion = _build_fusion_status(
+                    confirmed_alone=last_step_state["confirmed_alone"],
+                    alone_dur=last_step_state["alone_dur"],
+                    cur_baby=last_step_state["cur_baby"],
+                    has_confirmed_adult=tracker.has_confirmed_adult,
+                    is_crying=cur_vad["is_cry"],
+                    cause_str=cur_cry["vietnamese_cause"],
+                    max_baby=max_baby,
+                )
+                a_text, c_text = _format_audio_texts(cur_vad, cur_cry, is_camera=False)
+                return {
+                    "event": "audio_update",
+                    "is_short_video": is_short_video,
+                    "is_cry": bool(cur_vad.get("is_cry")),
+                    "badge": fusion["badge"],
+                    "color": fusion["color"],
+                    "title": f"[{fusion['badge']}] {fusion['title']} ({last_step_state['pct_done']}%)",
+                    "description": fusion["description"],
+                    "audio_text": a_text,
+                    "cause_text": c_text,
+                    "probabilities": cur_cry.get("probabilities", {}),
+                }
+
+            # Start Batch 1 (Frame 1) immediately, let fast ~0.1s ffmpeg finish, and kick off Gemini Audio
+            # RIGHT AWAY in parallel with Frame 1 Vision (zero waiting for Batch 2!).
             _fill_pending_batches(max_in_flight=1)
+            if audio_extract_fut is not None and not audio_extracted:
+                try:
+                    await asyncio.wait_for(asyncio.shield(audio_extract_fut), timeout=0.4)
+                except Exception:
+                    pass
+            _maybe_trigger_audio(0.04)
+
             if effective_concurrency > 1 and not eof:
-                await asyncio.sleep(0.2)
+                await asyncio.sleep(0.15)
                 _fill_pending_batches(max_in_flight=effective_concurrency)
+
+            audio_update_emitted_version = 0
+            audio_result_version = 0
+            last_audio_obj = None
+
             while pending_batches:
                 if await request.is_disconnected():
                     for _, fut in pending_batches:
@@ -871,7 +907,27 @@ async def stream_analysis(
                 # Keep pipeline saturated with subsequent batches
                 _fill_pending_batches(max_in_flight=effective_concurrency)
 
-                batch_results = await fut
+                # Race Vision batch against active_audio_task so audio_update streams to the browser
+                # the exact millisecond Gemini Audio finishes (never blocked waiting for a slow Vision batch!)
+                while not fut.done():
+                    wait_set = {fut}
+                    if active_audio_task is not None and not active_audio_task.done():
+                        wait_set.add(active_audio_task)
+                    done_set, _ = await asyncio.wait(wait_set, return_when=asyncio.FIRST_COMPLETED)
+                    if active_audio_task is not None and active_audio_task in done_set:
+                        if tracker.last_vad is not None and tracker.last_cry is not None:
+                            vad, cry = tracker.last_vad, tracker.last_cry
+                            if tracker.last_vad is not last_audio_obj:
+                                last_audio_obj = tracker.last_vad
+                                audio_result_version += 1
+                            if first_frame_yielded and audio_update_emitted_version < audio_result_version:
+                                audio_update_emitted_version = audio_result_version
+                                last_step_state["emitted_audio_status"] = vad.get("status", "PENDING")
+                                yield f"data: {json.dumps(_build_audio_update_event(vad, cry))}\n\n"
+                                yield sse_flush_padding
+                        active_audio_task = None
+
+                batch_results = fut.result()
                 _maybe_trigger_audio(batch_items[-1][1])
 
                 for (cur_fidx, cur_t, dt, frame_bgr), (annotated_bgr, metrics) in zip(batch_items, batch_results):
@@ -993,30 +1049,13 @@ async def stream_analysis(
 
                 if tracker.last_vad is not None and tracker.last_cry is not None:
                     vad, cry = tracker.last_vad, tracker.last_cry
-                    if last_step_state["emitted_audio_status"] != vad.get("status") or vad.get("is_cry"):
-                        fusion = _build_fusion_status(
-                            confirmed_alone=last_step_state["confirmed_alone"],
-                            alone_dur=last_step_state["alone_dur"],
-                            cur_baby=last_step_state["cur_baby"],
-                            has_confirmed_adult=tracker.has_confirmed_adult,
-                            is_crying=vad["is_cry"],
-                            cause_str=cry["vietnamese_cause"],
-                            max_baby=max_baby,
-                        )
-                        audio_text, cause_text = _format_audio_texts(vad, cry, is_camera=False)
-                        audio_payload = {
-                            "event": "audio_update",
-                            "is_short_video": is_short_video,
-                            "is_cry": bool(vad.get("is_cry")),
-                            "badge": fusion["badge"],
-                            "color": fusion["color"],
-                            "title": f"[{fusion['badge']}] {fusion['title']} ({last_step_state['pct_done']}%)",
-                            "description": fusion["description"],
-                            "audio_text": audio_text,
-                            "cause_text": cause_text,
-                            "probabilities": cry.get("probabilities", {}),
-                        }
-                        yield f"data: {json.dumps(audio_payload)}\n\n"
+                    if tracker.last_vad is not last_audio_obj:
+                        last_audio_obj = tracker.last_vad
+                        audio_result_version += 1
+                    if audio_update_emitted_version < audio_result_version or last_step_state["emitted_audio_status"] != vad.get("status"):
+                        audio_update_emitted_version = audio_result_version
+                        yield f"data: {json.dumps(_build_audio_update_event(vad, cry))}\n\n"
+                        yield sse_flush_padding
 
                 yield f"data: {json.dumps({'event': 'done'})}\n\n"
         finally:
