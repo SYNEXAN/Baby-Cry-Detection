@@ -318,6 +318,10 @@ async def get_test_examples():
         "mixkit.mp4",
         "280167556-female-teacher-checking-kids-d.mp4",
         "fromYout10s.mp4",
+        "Burping.mp4",
+        "Need(Hungry).mp4",
+        "Need(Ta_uot).mp4",
+        "PainByColic.mp4",
     ]
     examples = []
     for filename in candidate_files:

@@ -175,6 +175,26 @@ const DEFAULT_EXAMPLES = [
         filename: "fromYout10s.mp4",
         path: "VIDEO_TEST/fromYout10s.mp4",
         thumbnail_url: "thumbnails/fromYout10s.jpg"
+    },
+    {
+        filename: "Burping.mp4",
+        path: "VIDEO_TEST/Burping.mp4",
+        thumbnail_url: "thumbnails/Burping.jpg"
+    },
+    {
+        filename: "Need(Hungry).mp4",
+        path: "VIDEO_TEST/Need(Hungry).mp4",
+        thumbnail_url: "thumbnails/Need(Hungry).jpg"
+    },
+    {
+        filename: "Need(Ta_uot).mp4",
+        path: "VIDEO_TEST/Need(Ta_uot).mp4",
+        thumbnail_url: "thumbnails/Need(Ta_uot).jpg"
+    },
+    {
+        filename: "PainByColic.mp4",
+        path: "VIDEO_TEST/PainByColic.mp4",
+        thumbnail_url: "thumbnails/PainByColic.jpg"
     }
 ];
 
