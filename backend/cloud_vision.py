@@ -100,7 +100,10 @@ def _parse_label_set(env_name: str, defaults: set) -> set:
 class _GeminiBoxItem(BaseModel):
     role: str = Field(description="Either 'adult' or 'baby' (baby/child/toddler/infant)")
     box_2d: List[int] = Field(description="Bounding box [ymin, xmin, ymax, xmax] scaled 0..1000")
-    confidence: float = Field(default=0.85, description="Detection confidence between 0.0 and 1.0")
+    confidence: float = Field(
+        ...,
+        description="Per-person detection confidence between 0.0 and 1.0 based on visual clarity, pose, and occlusion",
+    )
 
 
 class _GeminiVisionResponse(BaseModel):
@@ -309,7 +312,8 @@ class CloudVisionDetector:
 
         prompt = (
             "Detect all people as 'baby' (infant/toddler/child) or 'adult' (parent/teacher/caregiver). "
-            "Return box_2d [ymin, xmin, ymax, xmax] normalized 0..1000."
+            "For each person, return box_2d [ymin, xmin, ymax, xmax] normalized 0..1000 and an individual "
+            "confidence score (0.0 to 1.0) reflecting visual clarity, face visibility, and partial occlusion."
         )
 
         ordered_models = self.quota.get_candidate_models(self.gemini_models, scope="vision")
@@ -399,7 +403,8 @@ class CloudVisionDetector:
         prompt = (
             f"This image is a {rows}x{cols} grid containing {n} separate video frames. "
             "Detect all people in every panel as 'baby' (infant/toddler/child) or 'adult' (parent/teacher/caregiver). "
-            "Return box_2d [ymin, xmin, ymax, xmax] normalized 0..1000 relative to the full grid image."
+            "For each person, return box_2d [ymin, xmin, ymax, xmax] normalized 0..1000 relative to the full grid image "
+            "and an individual confidence score (0.0 to 1.0) reflecting visual clarity, face visibility, and partial occlusion."
         )
 
         ordered_models = self.quota.get_candidate_models(self.gemini_models, scope="vision")
