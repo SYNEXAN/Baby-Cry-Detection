@@ -1136,7 +1136,7 @@ async function initCameraMediaPipe() {
             }
             return mpObjectDetector;
         } catch (err) {
-            console.warn("MediaPipe ObjectDetector init failed (using Gemini-only camera mode):", err);
+            console.warn("MediaPipe ObjectDetector init failed (using server-only camera mode):", err);
             mpInitPromise = null;
             return null;
         }
@@ -1723,7 +1723,7 @@ async function startCamera() {
         statusBanner.className = "status-banner";
         statusBanner.style.backgroundColor = "#FEF3C7";
         statusBanner.style.color = "#92400E";
-        statusBanner.textContent = "CAMERA REALTIME: Đang khởi động bộ bám khung hình 30 FPS & kết nối Gemini...";
+        statusBanner.textContent = "CAMERA REALTIME: Đang khởi động bộ bám khung hình 30 FPS & kết nối hệ thống AI...";
 
         // Start 30 FPS client-side MediaPipe tracker in parallel with background Gemini role/audio loop
         initCameraMediaPipe().then((detector) => {

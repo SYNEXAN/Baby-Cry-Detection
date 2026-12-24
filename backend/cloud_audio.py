@@ -201,7 +201,7 @@ class CloudAudioAnalyzer:
             return self._make_empty_result("SILENCE", "Yên tĩnh / Không có tiếng khóc")
 
         if self._client is None:
-            return self._make_empty_result("AMBIENT_NOISE", "Chưa cấu hình GEMINI_API_KEY cho phân tích âm thanh")
+            return self._make_empty_result("AMBIENT_NOISE", "Chưa cấu hình dịch vụ phân tích âm thanh")
 
         # Normalize amplitude slightly for clearer audio classification
         peak = float(np.max(np.abs(audio_np)))
@@ -225,7 +225,7 @@ class CloudAudioAnalyzer:
         try:
             ordered_models = self.quota.get_candidate_models(self.gemini_models, scope="audio")
             if not ordered_models:
-                return self._make_empty_result("AMBIENT_NOISE", "Các model Gemini Audio đang hết quota / cooldown")
+                return self._make_empty_result("AMBIENT_NOISE", "Hệ thống phân tích âm thanh đang tạm bận, vui lòng thử lại sau")
 
             response = None
             last_err = None
@@ -297,4 +297,4 @@ class CloudAudioAnalyzer:
 
         except Exception as exc:
             logger.warning("Gemini audio analysis failed: %s", exc)
-            return self._make_empty_result("AMBIENT_NOISE", "Không thể phân tích âm thanh (Lỗi Gemini API)")
+            return self._make_empty_result("AMBIENT_NOISE", "Không thể phân tích âm thanh (Lỗi kết nối hệ thống AI)")
