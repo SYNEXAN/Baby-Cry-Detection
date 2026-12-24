@@ -105,6 +105,8 @@ const outFullscreenBtn = document.getElementById("outFullscreenBtn");
 
 const addVideoBtn = document.getElementById("addVideoBtn");
 const cameraBtn = document.getElementById("cameraBtn");
+const switchCameraBtn = document.getElementById("switchCameraBtn");
+const switchCameraLabel = document.getElementById("switchCameraLabel");
 const runBtn = document.getElementById("runBtn");
 const stopBtn = document.getElementById("stopBtn");
 const statusBanner = document.getElementById("statusBanner");
@@ -123,6 +125,9 @@ let eventSource = null;
 let isAnalyzing = false;
 let cameraStream = null;
 let isCameraActive = false;
+let cameraFacingMode = "user"; // "user" (front) | "environment" (rear)
+let cameraCurrentDeviceId = "";
+let isSwitchingCamera = false;
 let cameraLoopTimer = null;
 let cameraAbortController = null;
 let cameraCanvas = null;
@@ -805,11 +810,32 @@ async function handleUploadFile(file) {
 }
 
 // 3b. Real-Time Computer Camera Capture & Live Analysis
+function updateSwitchCameraButtonUI() {
+    if (!switchCameraBtn) return;
+    if (!isCameraActive) {
+        switchCameraBtn.style.display = "none";
+        switchCameraBtn.disabled = false;
+        return;
+    }
+    switchCameraBtn.style.display = "inline-flex";
+    switchCameraBtn.disabled = isSwitchingCamera;
+    const isRear = cameraFacingMode === "environment";
+    if (switchCameraLabel) {
+        switchCameraLabel.textContent = isSwitchingCamera
+            ? "Đang đổi..."
+            : (isRear ? "Cam Trước" : "Cam Sau");
+    }
+    switchCameraBtn.title = isRear
+        ? "Đang dùng camera sau — bấm để chuyển sang camera trước"
+        : "Đang dùng camera trước — bấm để chuyển sang camera sau";
+}
+
 function resetCameraButton() {
     if (cameraBtn) {
         cameraBtn.textContent = "Bật Camera";
         cameraBtn.classList.remove("camera-active");
     }
+    updateSwitchCameraButtonUI();
 }
 
 function downsampleTo16k(inputFloat32, inputSampleRate) {
@@ -954,6 +980,9 @@ function redrawOverlayOnResize() {
 
 function stopCameraStream() {
     isCameraActive = false;
+    isSwitchingCamera = false;
+    cameraCurrentDeviceId = "";
+    updateSwitchCameraButtonUI();
     if (mpRafId) {
         cancelAnimationFrame(mpRafId);
         mpRafId = null;
@@ -1433,6 +1462,153 @@ async function runCameraRealtimeLoop() {
     }
 }
 
+async function acquireCameraStream(facingMode, withAudio = true, preferredDeviceId = "") {
+    const baseVideo = { width: { ideal: 640 }, height: { ideal: 480 } };
+    const videoConstraints = preferredDeviceId
+        ? { ...baseVideo, deviceId: { exact: preferredDeviceId } }
+        : { ...baseVideo, facingMode: { ideal: facingMode } };
+
+    if (withAudio) {
+        try {
+            return await navigator.mediaDevices.getUserMedia({
+                video: videoConstraints,
+                audio: true,
+            });
+        } catch (_) {
+            // Fallback to video-only if microphone permission is denied or unavailable
+        }
+    }
+    return await navigator.mediaDevices.getUserMedia({
+        video: videoConstraints,
+        audio: false,
+    });
+}
+
+async function acquireVideoStreamForSwitch(targetFacingMode, prevDeviceId = "") {
+    const baseVideo = { width: { ideal: 640 }, height: { ideal: 480 } };
+
+    // 1. Try exact facingMode first (most reliable on iOS Safari & Android Chrome)
+    try {
+        return await navigator.mediaDevices.getUserMedia({
+            video: { ...baseVideo, facingMode: { exact: targetFacingMode } },
+            audio: false,
+        });
+    } catch (_) {
+        // Continue to deviceId / ideal fallbacks
+    }
+
+    // 2. Enumerate video inputs to pick an alternate camera deviceId if available
+    if (navigator.mediaDevices && typeof navigator.mediaDevices.enumerateDevices === "function") {
+        try {
+            const devices = await navigator.mediaDevices.enumerateDevices();
+            const videoInputs = devices.filter(d => d.kind === "videoinput");
+            if (videoInputs.length > 1) {
+                const wantRear = targetFacingMode === "environment";
+                const labelRegex = wantRear
+                    ? /(back|rear|environment|sau)/i
+                    : /(front|user|face|trước)/i;
+                const matched =
+                    videoInputs.find(d => d.deviceId && d.deviceId !== prevDeviceId && labelRegex.test(d.label || "")) ||
+                    videoInputs.find(d => d.deviceId && d.deviceId !== prevDeviceId);
+                if (matched) {
+                    return await navigator.mediaDevices.getUserMedia({
+                        video: { ...baseVideo, deviceId: { exact: matched.deviceId } },
+                        audio: false,
+                    });
+                }
+            }
+        } catch (_) {
+            // Fall through to ideal constraint
+        }
+    }
+
+    // 3. Final fallback: ideal facingMode
+    return await navigator.mediaDevices.getUserMedia({
+        video: { ...baseVideo, facingMode: { ideal: targetFacingMode } },
+        audio: false,
+    });
+}
+
+async function switchCamera() {
+    if (!isCameraActive || isSwitchingCamera) return;
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return;
+
+    const prevFacingMode = cameraFacingMode;
+    const prevDeviceId = cameraCurrentDeviceId;
+    const targetFacingMode = prevFacingMode === "environment" ? "user" : "environment";
+
+    isSwitchingCamera = true;
+    updateSwitchCameraButtonUI();
+
+    const existingAudioTracks = cameraStream ? cameraStream.getAudioTracks() : [];
+
+    // Stop current video tracks first so mobile hardware releases the active camera before opening the other lens
+    if (cameraStream) {
+        cameraStream.getVideoTracks().forEach(track => track.stop());
+    }
+
+    let newVideoStream = null;
+    try {
+        newVideoStream = await acquireVideoStreamForSwitch(targetFacingMode, prevDeviceId);
+    } catch (err) {
+        console.warn("Switch camera failed, restoring previous camera:", err);
+        try {
+            newVideoStream = await acquireCameraStream(prevFacingMode, false, prevDeviceId);
+        } catch (restoreErr) {
+            console.error("Failed to restore camera:", restoreErr);
+            isSwitchingCamera = false;
+            stopCameraStream();
+            statusBanner.className = "status-banner";
+            statusBanner.style.backgroundColor = "#FEE2E2";
+            statusBanner.style.color = "#991B1B";
+            statusBanner.textContent = "LỖI: Không thể chuyển đổi camera. Vui lòng bật lại camera.";
+            return;
+        }
+    }
+
+    if (!isCameraActive) {
+        // User stopped camera while switch was in progress
+        newVideoStream.getTracks().forEach(t => t.stop());
+        isSwitchingCamera = false;
+        updateSwitchCameraButtonUI();
+        return;
+    }
+
+    const newVideoTrack = newVideoStream.getVideoTracks()[0];
+    if (newVideoTrack) {
+        const settings = typeof newVideoTrack.getSettings === "function" ? newVideoTrack.getSettings() : {};
+        cameraCurrentDeviceId = settings.deviceId || "";
+        if (settings.facingMode === "user" || settings.facingMode === "environment") {
+            cameraFacingMode = settings.facingMode;
+        } else if (!prevDeviceId || cameraCurrentDeviceId !== prevDeviceId) {
+            cameraFacingMode = targetFacingMode;
+        }
+    }
+
+    cameraStream = new MediaStream([
+        ...(newVideoTrack ? [newVideoTrack] : []),
+        ...existingAudioTracks,
+    ]);
+
+    // Reset tracker boxes so boxes from the previous camera lens do not linger
+    mpLastVideoTime = -1;
+    cameraMpTracks = [];
+    lastGeminiCameraBoxes = [];
+    clearCameraOverlay();
+
+    inputVideo.srcObject = cameraStream;
+    inputVideo.play().catch(() => {});
+
+    const liveVid = document.getElementById("liveOutputVideo");
+    if (liveVid) {
+        liveVid.srcObject = cameraStream;
+        try { await liveVid.play(); } catch (_) {}
+    }
+
+    isSwitchingCamera = false;
+    updateSwitchCameraButtonUI();
+}
+
 async function startCamera() {
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
         alert("Trình duyệt không hỗ trợ truy cập Camera.");
@@ -1444,16 +1620,14 @@ async function startCamera() {
     }
 
     try {
-        try {
-            cameraStream = await navigator.mediaDevices.getUserMedia({
-                video: { width: { ideal: 640 }, height: { ideal: 480 } },
-                audio: true,
-            });
-        } catch (_) {
-            cameraStream = await navigator.mediaDevices.getUserMedia({
-                video: { width: { ideal: 640 }, height: { ideal: 480 } },
-                audio: false,
-            });
+        cameraStream = await acquireCameraStream(cameraFacingMode, true);
+        const activeVideoTrack = cameraStream.getVideoTracks()[0];
+        if (activeVideoTrack && typeof activeVideoTrack.getSettings === "function") {
+            const settings = activeVideoTrack.getSettings();
+            cameraCurrentDeviceId = settings.deviceId || "";
+            if (settings.facingMode === "user" || settings.facingMode === "environment") {
+                cameraFacingMode = settings.facingMode;
+            }
         }
 
         document.querySelectorAll(".example-card").forEach(c => c.classList.remove("selected"));
@@ -1501,6 +1675,7 @@ async function startCamera() {
             cameraBtn.textContent = "Tắt Camera";
             cameraBtn.classList.add("camera-active");
         }
+        updateSwitchCameraButtonUI();
 
         resetOutputs();
         const liveStage = document.getElementById("liveCameraStage");
@@ -2478,6 +2653,12 @@ if (cameraBtn) {
         } else {
             startCamera();
         }
+    });
+}
+if (switchCameraBtn) {
+    switchCameraBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        switchCamera();
     });
 }
 runBtn.addEventListener("click", startAnalysis);
