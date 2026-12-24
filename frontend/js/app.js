@@ -1117,7 +1117,7 @@ async function initCameraMediaPipe() {
                         delegate: "GPU",
                     },
                     runningMode: "VIDEO",
-                    scoreThreshold: 0.35,
+                    scoreThreshold: 0.50,
                     maxResults: 6,
                     categoryAllowlist: ["person"],
                 });
@@ -1129,7 +1129,7 @@ async function initCameraMediaPipe() {
                         delegate: "CPU",
                     },
                     runningMode: "VIDEO",
-                    scoreThreshold: 0.35,
+                    scoreThreshold: 0.50,
                     maxResults: 6,
                     categoryAllowlist: ["person"],
                 });
@@ -1214,6 +1214,7 @@ function updateMpTracksWithDetections(dets, nowMs) {
                 roleUpdatedAt: initRole === "pending" ? 0 : nowMs,
                 lastSeenAt: nowMs,
                 misses: 0,
+                geminiMisses: 0,
             });
         }
     }
@@ -1235,7 +1236,7 @@ function mergeGeminiRolesIntoMpTracks(geminiBoxes) {
     const nowMs = Date.now();
     lastGeminiCameraBoxes = Array.isArray(geminiBoxes) ? geminiBoxes : [];
     lastGeminiCameraMs = nowMs;
-    if (cameraMpTracks.length === 0 || lastGeminiCameraBoxes.length === 0) return;
+    if (cameraMpTracks.length === 0) return;
 
     const usedTracks = new Set();
     for (const g of lastGeminiCameraBoxes) {
@@ -1259,6 +1260,18 @@ function mergeGeminiRolesIntoMpTracks(geminiBoxes) {
             cameraMpTracks[bestIdx].role = g.role;
             cameraMpTracks[bestIdx].conf = g.conf || cameraMpTracks[bestIdx].mpConf;
             cameraMpTracks[bestIdx].roleUpdatedAt = nowMs;
+            cameraMpTracks[bestIdx].geminiMisses = 0;
+        }
+    }
+
+    // Revoke unconfirmed tracks when Gemini reports 0 people or does not re-confirm them
+    for (let i = 0; i < cameraMpTracks.length; i++) {
+        if (usedTracks.has(i)) continue;
+        const tr = cameraMpTracks[i];
+        tr.geminiMisses = (tr.geminiMisses || 0) + 1;
+        if (lastGeminiCameraBoxes.length === 0 || tr.geminiMisses >= 2) {
+            tr.role = "pending";
+            tr.roleUpdatedAt = 0;
         }
     }
 }
@@ -1299,14 +1312,17 @@ function runCameraMediaPipeLoop() {
                 }
                 updateMpTracksWithDetections(dets, nowMs);
 
-                const renderBoxes = cameraMpTracks.map((tr) => ({
-                    role: tr.role,
-                    conf: tr.role === "pending" ? tr.mpConf : tr.conf,
-                    x1: tr.x1,
-                    y1: tr.y1,
-                    x2: tr.x2,
-                    y2: tr.y2,
-                }));
+                // Only render Gemini-confirmed person tracks (filters out MediaPipe clutter false positives)
+                const renderBoxes = cameraMpTracks
+                    .filter((tr) => tr.role !== "pending" && (nowMs - (tr.roleUpdatedAt || 0) < 6000))
+                    .map((tr) => ({
+                        role: tr.role,
+                        conf: tr.conf || tr.mpConf,
+                        x1: tr.x1,
+                        y1: tr.y1,
+                        x2: tr.x2,
+                        y2: tr.y2,
+                    }));
 
                 // If MediaPipe momentarily missed a tiny occluded baby that Gemini just saw (<3.5s), show Gemini box
                 if (nowMs - lastGeminiCameraMs < 3500 && lastGeminiCameraBoxes.length > 0) {
