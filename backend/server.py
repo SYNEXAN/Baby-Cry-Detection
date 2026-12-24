@@ -204,6 +204,8 @@ def _build_fusion_status(
     is_crying: bool,
     cause_str: str,
     max_baby: int = 0,
+    cur_adult: int = 0,
+    is_camera: bool = False,
 ) -> dict:
     if confirmed_alone and is_crying:
         return {
@@ -225,6 +227,13 @@ def _build_fusion_status(
             "color": "#2563EB",
             "title": "CHÚ Ý: TRẺ ĐANG KHÓC (CÓ NGƯỜI LỚN TRÔNG COI)",
             "description": f"Có người lớn bên cạnh, trẻ đang khóc do: {cause_str}.",
+        }
+    if is_camera and cur_baby == 0 and cur_adult == 0:
+        return {
+            "badge": "EMPTY",
+            "color": "#64748B",
+            "title": "PHÒNG TRỐNG: KHÔNG PHÁT HIỆN NGƯỜI",
+            "description": "Không phát hiện người nào trong khung hình hiện tại.",
         }
     if cur_baby > 0 or max_baby > 0 or has_confirmed_adult:
         return {
@@ -595,6 +604,8 @@ async def analyze_live_frame(
         has_confirmed_adult=tracker.has_confirmed_adult,
         is_crying=vad["is_cry"],
         cause_str=cry["vietnamese_cause"],
+        cur_adult=cur_adult,
+        is_camera=True,
     )
     audio_text, cause_text = _format_audio_texts(vad, cry, is_camera=True)
 
